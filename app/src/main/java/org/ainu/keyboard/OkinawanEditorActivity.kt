@@ -54,7 +54,7 @@ class OkinawanEditorActivity : Activity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(background)
+            setBackgroundColor(this@OkinawanEditorActivity.background)
             setPadding(dp(16), dp(12), dp(16), dp(12))
         }
         val header = LinearLayout(this).apply {
