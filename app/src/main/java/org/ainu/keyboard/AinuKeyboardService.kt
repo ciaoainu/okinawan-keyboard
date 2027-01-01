@@ -1,6 +1,7 @@
 package org.ainu.keyboard
 
 import android.inputmethodservice.InputMethodService
+import android.graphics.Typeface
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Color
@@ -44,6 +45,12 @@ class AinuKeyboardService : InputMethodService() {
 
     private inner class KeyboardView : View(this@AinuKeyboardService) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val uchinaaTypeface = runCatching {
+            Typeface.createFromAsset(
+                this@AinuKeyboardService.assets,
+                "fonts/UchinaaSansPrototype04-Regular.otf"
+            )
+        }.getOrDefault(Typeface.DEFAULT)
         private var startX = 0f
         private var startY = 0f
         private var startRow = 0
@@ -257,6 +264,14 @@ class AinuKeyboardService : InputMethodService() {
                     )
 
                     if (displayLabel.isNotEmpty()) {
+                        paint.typeface = if (!latin && !emojiMode &&
+                            (label in kanaMap || label == "DIACRITICS" ||
+                             label == "PUNCTUATION" || label == "MODE")
+                        ) {
+                            uchinaaTypeface
+                        } else {
+                            Typeface.DEFAULT
+                        }
                         paint.color = Color.rgb(35, 43, 55)
                         paint.textAlign = Paint.Align.CENTER
                         paint.textSize = when {
