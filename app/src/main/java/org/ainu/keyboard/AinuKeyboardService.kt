@@ -785,11 +785,10 @@ class AinuKeyboardService : InputMethodService() {
                 toolbarPaint.color = ink
                 toolbarPaint.textAlign = Paint.Align.CENTER
                 toolbarPaint.textSize = size * 0.86f
-                // Wider label with a double-column touch area; no background at rest.
-                toolbarPaint.textScaleX = if (label == "123" || label == "ABC") 1.16f else 1f
+                // Natural glyph proportions, centered in the wider touch area.
+                toolbarPaint.textScaleX = 1f
                 canvas.drawText(label, cx,
                     cy - (toolbarPaint.ascent() + toolbarPaint.descent()) / 2f, toolbarPaint)
-                toolbarPaint.textScaleX = 1f
                 return
             }
             if (id == "TOOL_PASTE") {
