@@ -11,8 +11,8 @@ android {
         applicationId = "org.okinawan.keyboard"
         minSdk = 23
         targetSdk = 28
-        versionCode = 8
-        versionName = "0.3.2"
+        versionCode = 9
+        versionName = "0.3.3"
     }
 
     compileOptions {
