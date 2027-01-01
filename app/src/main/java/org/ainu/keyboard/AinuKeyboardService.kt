@@ -6,6 +6,9 @@ import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.view.Gravity
+import android.widget.PopupWindow
 import android.content.Context
 import android.view.inputmethod.InputMethodManager
 import android.view.View
@@ -64,6 +67,8 @@ class AinuKeyboardService : InputMethodService() {
         private var previewAnchorX = 0f
         private var previewAnchorY = 0f
         private var spaceLongPressed = false
+        private var floatingPreview: PopupWindow? = null
+        private var floatingPreviewView: View? = null
 
         private val spaceHold = Runnable {
             if (pressedKey == "SPACE" && !spaceLongPressed) {
@@ -334,31 +339,105 @@ class AinuKeyboardService : InputMethodService() {
             drawFlickPreview(canvas)
         }
 
-        // The popup stays inside this Canvas so edge keys are never clipped by the IME window.
+        private fun previewCellWidth(): Float {
+            val margin = dp(3).toFloat()
+            val horizontalRoom = minOf(previewAnchorX, width - previewAnchorX) - margin
+            return minOf(dp(53).toFloat(), horizontalRoom / 1.5f).coerceAtLeast(0f)
+        }
+
+        // For the top row, a non-interactive floating window can extend above the IME.
+        // If a device does not allow it, the centered compact Canvas preview is the fallback.
+        private fun showFloatingTopPreview() {
+            if (Build.VERSION.SDK_INT < 29 || previewChoices == null || windowToken == null) return
+            val cell = previewCellWidth()
+            val margin = dp(3).toFloat()
+            if (cell <= 0f || previewAnchorY >= 1.5f * cell + margin) return
+            val popupSize = (3f * cell + 2f * margin).toInt().coerceAtLeast(1)
+            val content = object : View(this@AinuKeyboardService) {
+                override fun onDraw(canvas: Canvas) {
+                    super.onDraw(canvas)
+                    renderFlickPreview(canvas, width / 2f, height / 2f, cell, cell, cell, cell)
+                }
+            }
+            val popup = PopupWindow(content, popupSize, popupSize, false).apply {
+                isTouchable = false
+                isOutsideTouchable = false
+                isClippingEnabled = false
+                // Absolute screen coordinates, not coordinates clamped to the keyboard window.
+                setIsLaidOutInScreen(true)
+                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+                animationStyle = 0
+            }
+            val location = IntArray(2)
+            getLocationOnScreen(location)
+            val x = (location[0] + previewAnchorX - popupSize / 2f).toInt()
+            val y = (location[1] + previewAnchorY - popupSize / 2f).toInt()
+            // Avoid trying to overlap the physical top of the display in landscape, etc.
+            if (y < 0) return
+            try {
+                popup.showAtLocation(this, Gravity.TOP or Gravity.LEFT, x, y)
+                floatingPreview = popup
+                floatingPreviewView = content
+            } catch (_: RuntimeException) {
+                // The device or embedding window may disallow a floating preview.
+                if (popup.isShowing) popup.dismiss()
+                floatingPreview = null
+                floatingPreviewView = null
+            }
+        }
+
         private fun drawFlickPreview(canvas: Canvas) {
+            if (previewChoices == null || floatingPreview?.isShowing == true) return
+            val cell = previewCellWidth()
+            if (cell <= 0f) return
+            val margin = dp(3).toFloat()
+            val above = previewAnchorY - margin
+            val below = height - previewAnchorY - margin
+            // Keep the popup CENTER exactly on the pressed key. Unlike the previous
+            // version, never move the center up or down to fit the window.
+            // The arm(s) nearest an edge are compressed vertically when necessary.
+            val centerH = minOf(cell, minOf(above, below) * 0.75f).coerceAtLeast(0f)
+            val upperH = minOf(cell, above - centerH / 2f).coerceAtLeast(0f)
+            val lowerH = minOf(cell, below - centerH / 2f).coerceAtLeast(0f)
+            if (centerH <= 0f || upperH <= 0f || lowerH <= 0f) return
+            renderFlickPreview(canvas, previewAnchorX, previewAnchorY, cell, centerH, upperH, lowerH)
+        }
+
+        private fun renderFlickPreview(
+            canvas: Canvas, cx: Float, cy: Float, cellW: Float,
+            centerH: Float, upperH: Float, lowerH: Float
+        ) {
             val choices = previewChoices ?: return
             if (choices.size != 5) return
-            val margin = dp(3).toFloat()
-            val cell = minOf(
-                dp(53).toFloat(), (width - 2 * margin) / 3f,
-                (height - 2 * margin) / 3f
-            )
-            if (cell <= 0f) return
-            val reach = cell * 1.5f
-            val cx = previewAnchorX.coerceIn(margin + reach, width - margin - reach)
-            val cy = previewAnchorY.coerceIn(margin + reach, height - margin - reach)
-            // Tap, left, up, right, down; identical to the actual input mappings.
-            val offsetsX = floatArrayOf(0f, -1f, 0f, 1f, 0f)
-            val offsetsY = floatArrayOf(0f, 0f, -1f, 0f, 1f)
             val selectedIndex = flickIndex(previewDirection)
-
+            val modifier = pressedKey == "DIACRITICS"
+            val gap = dp(1).toFloat()
+            // Same order as input: center, left, up, right, down.
             for (i in choices.indices) {
-                val x = cx + cell * offsetsX[i]
-                val y = cy + cell * offsetsY[i]
-                val half = cell / 2f - dp(1).toFloat()
-                val rect = RectF(x - half, y - half, x + half, y + half)
+                val x = when (i) {
+                    1 -> cx - cellW
+                    3 -> cx + cellW
+                    else -> cx
+                }
+                val tileH = when (i) {
+                    2 -> upperH
+                    4 -> lowerH
+                    else -> centerH
+                }
+                val y = when (i) {
+                    2 -> cy - (centerH + upperH) / 2f
+                    4 -> cy + (centerH + lowerH) / 2f
+                    else -> cy
+                }
+                val rect = RectF(
+                    x - cellW / 2f + gap, y - tileH / 2f + gap,
+                    x + cellW / 2f - gap, y + tileH / 2f - gap
+                )
+                if (rect.height() <= 0f || rect.width() <= 0f) continue
                 val available = choices[i] != null
-                val selected = selectedIndex == i && available
+                // The modifier's center is deliberately blank and WHITE, even on tap.
+                val selected = selectedIndex == i && available && !(modifier && i == 0)
 
                 previewPaint.style = Paint.Style.FILL
                 previewPaint.color = when {
@@ -366,34 +445,42 @@ class AinuKeyboardService : InputMethodService() {
                     available -> Color.WHITE
                     else -> Color.rgb(230, 233, 239)
                 }
-                canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), previewPaint)
+                val radius = minOf(dp(9).toFloat(), rect.height() / 3f)
+                canvas.drawRoundRect(rect, radius, radius, previewPaint)
                 previewPaint.color = Color.rgb(110, 135, 165)
                 previewPaint.style = Paint.Style.STROKE
                 previewPaint.strokeWidth = dp(1).coerceAtLeast(1).toFloat()
-                canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), previewPaint)
+                canvas.drawRoundRect(rect, radius, radius, previewPaint)
                 previewPaint.style = Paint.Style.FILL
 
                 val value = choices[i] ?: "—"
-                previewPaint.typeface = if (available) uchinaaTypeface else Typeface.DEFAULT
+                if (value.isEmpty()) continue
+                // Use the system font for the four conventional modifier symbols,
+                // including dotted circle + U+0313. Kana use the custom font.
+                previewPaint.typeface = if (available && !modifier) uchinaaTypeface else Typeface.DEFAULT
                 previewPaint.color = when {
                     selected -> Color.WHITE
                     available -> Color.rgb(35, 43, 55)
                     else -> Color.rgb(144, 151, 164)
                 }
                 previewPaint.textAlign = Paint.Align.CENTER
-                previewPaint.textSize = minOf(dp(28).toFloat(), cell * 0.58f)
-                val maxTextWidth = cell - dp(9)
+                previewPaint.textSize = minOf(dp(28).toFloat(), cellW * 0.58f, rect.height() * 0.85f)
+                val maxTextWidth = (rect.width() - dp(5)).coerceAtLeast(1f)
                 val measured = previewPaint.measureText(value)
-                if (measured > maxTextWidth && maxTextWidth > 0) {
-                    previewPaint.textSize *= maxTextWidth / measured
-                }
+                if (measured > maxTextWidth) previewPaint.textSize *= maxTextWidth / measured
                 val baseline = y - (previewPaint.ascent() + previewPaint.descent()) / 2f
+                canvas.save()
+                canvas.clipRect(rect)
                 canvas.drawText(value, x, baseline, previewPaint)
+                canvas.restore()
             }
         }
 
         private fun clearGesture() {
             removeCallbacks(spaceHold)
+            floatingPreview?.dismiss()
+            floatingPreview = null
+            floatingPreviewView = null
             activePointer = -1
             pressedKey = null
             previewChoices = null
@@ -492,9 +579,10 @@ class AinuKeyboardService : InputMethodService() {
                     previewChoices = choicesForKey(label)
                     previewAnchorX = (startCol + 0.5f) * width / currentRows[startRow].size
                     previewAnchorY = topPadding + (startRow + 0.5f) * cellH
+                    showFloatingTopPreview()
                 }
                 if (label == "SPACE") {
-                    postDelayed(spaceHold, 500L)
+                    postDelayed(spaceHold, 350L)
                 }
                 invalidate()
                 return true
@@ -511,6 +599,7 @@ class AinuKeyboardService : InputMethodService() {
                 val direction = flickDirection(dx, dy)
                 if (direction != previewDirection) {
                     previewDirection = direction
+                    floatingPreviewView?.invalidate()
                     invalidate()
                 }
                 return true
@@ -569,16 +658,7 @@ class AinuKeyboardService : InputMethodService() {
     private val punctuationChoices = listOf("、", "。", "?", "!", "・")
 
     private fun choicesForKey(label: String): List<String?>? = when (label) {
-        "DIACRITICS" -> {
-            val before = modifierContext().orEmpty()
-            listOf(
-                cycleEdit(before)?.second,
-                transformEdit(before, "dakuten")?.second,
-                transformEdit(before, "small")?.second,
-                transformEdit(before, "handakuten")?.second,
-                transformEdit(before, "chon")?.second
-            )
-        }
+        "DIACRITICS" -> listOf("", "゛", "小", "゜", "◌\u0313")
         "PUNCTUATION" -> punctuationChoices
         else -> kanaMap[label]
     }
