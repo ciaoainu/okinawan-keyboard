@@ -30,6 +30,7 @@ class AinuKeyboardService : InputMethodService() {
     private var capsLock = false
     private var lastShiftTapTime = 0L
     private var emojiMode = false
+    private var symbolMode = false
     private val undoHistory = mutableListOf<Pair<String, String>>()
     private data class CursorSignature(val leftHash: Int, val leftLength: Int,
         val rightHash: Int, val rightLength: Int)
@@ -50,7 +51,8 @@ class AinuKeyboardService : InputMethodService() {
             clearEditHistory()
             lastTypedText = null
         }
-        activeKeyboard?.dismissSymbolPopup()
+        if (!restarting) symbolMode = false
+        activeKeyboard?.invalidate()
         if (keyboardVisible) activeKeyboard?.startClipboardUpdates()
     }
 
@@ -62,6 +64,7 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         keyboardVisible = false
+        symbolMode = false
         activeKeyboard?.stopClipboardUpdates()
         super.onFinishInputView(finishingInput)
     }
@@ -74,6 +77,7 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onWindowHidden() {
         keyboardVisible = false
+        symbolMode = false
         activeKeyboard?.stopClipboardUpdates()
         super.onWindowHidden()
     }
@@ -214,6 +218,17 @@ class AinuKeyboardService : InputMethodService() {
             showKeyboardPicker()
             return
         }
+        if (label == "TOOL_SYMBOLS") {
+            if (emojiMode) {
+                emojiMode = false
+                symbolMode = true
+                setInputView(onCreateInputView())
+            } else {
+                symbolMode = !symbolMode
+                activeKeyboard?.invalidate()
+            }
+            return
+        }
         val ic = currentInputConnection ?: return
         when (label) {
             "TOOL_CUT" -> {
@@ -272,7 +287,6 @@ class AinuKeyboardService : InputMethodService() {
         }
 
         fun stopClipboardUpdates() {
-            dismissSymbolPopup()
             if (clipboardListening) {
                 runCatching { clipboardManager()?.removePrimaryClipChangedListener(clipboardListener) }
             }
@@ -337,19 +351,6 @@ class AinuKeyboardService : InputMethodService() {
         private var previewAnchorX = 0f
         private var previewAnchorY = 0f
         private var spaceLongPressed = false
-        private var periodLongPressed = false
-
-        private val periodHold = Runnable {
-            if (pressedKey == "." && latinMode && !emojiMode) {
-                periodLongPressed = true
-                symbolPopupOpen = true
-                popupAnchorX = startX
-                popupSelection = null
-                previewChoices = null
-                invalidate()
-            }
-        }
-
         private val spaceHold = Runnable {
             if (pressedKey == "SPACE" && !spaceLongPressed) {
                 val manager = this@AinuKeyboardService.getSystemService(
@@ -380,19 +381,18 @@ class AinuKeyboardService : InputMethodService() {
         )
 
         
-        // Original number/punctuation set, plus five useful Latin symbols.
-        private val popupSymbols = listOf(
-            "1", "2", "3", "4", "5", "6", "7",
-            "8", "9", "0", "@", "#", "%", "&",
-            "~", "¥", "_", "=", "-", "+", "/",
-            "(", ")", "[", "]", "*", "\"", "'",
-            ":", ";", "!", "?", ",", ".", "☺︎記"
-        )
-        private val popupColumns = 7
-        private val popupRows = 5
-        private var symbolPopupOpen = false
-        private var popupSelection: String? = null
-        private var popupAnchorX = 0f
+        private fun symbolRows(): List<List<String>> {
+            val quotes = if (latinMode) listOf("\"", "'") else listOf("「", "」")
+            val punctuation = if (latinMode) listOf("!", "?", ",", ".")
+                else listOf("!", "?", "、", "。", "『", "』")
+            return listOf(
+                listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+                listOf("@", "#", "%", "&", "~", "¥", "_", "=", "-", "+"),
+                listOf("/", "(", ")", "[", "]", "*") + quotes + listOf(":", ";"),
+                punctuation,
+                listOf("UNDO", "☺︎記", "SPACE", "⌫", "↵")
+            )
+        }
 
         private val emojiRows = listOf(
             listOf("😊", "😂", "🥹", "😭", "🤣", "😅", "🥰", "😘"),
@@ -410,8 +410,32 @@ class AinuKeyboardService : InputMethodService() {
         private fun rows(): List<List<String>> {
             return when {
                 emojiMode -> emojiRows + emojiBottomRow
+                symbolMode -> symbolRows()
                 latinMode -> latinRows
                 else -> kanaRows
+            }
+        }
+
+        private fun rowWeights(row: List<String>, index: Int, rowCount: Int): List<Float> {
+            if (emojiMode || symbolMode) {
+                return if (index == rowCount - 1) {
+                    row.map { if (it == "SPACE") 4.5f else 1f }
+                } else List(row.size) { 1f }
+            }
+            if (!latinMode) return List(row.size) { 1f }
+            return when (index) {
+                2 -> row.map {
+                    if (it == "⇧" || it == "☺︎記" || it == "⌫") 1.4f else 1f
+                }
+                3 -> row.map {
+                    when (it) {
+                        "MODE", "↵" -> 1.2f
+                        ",", "." -> 0.8f
+                        "SPACE" -> 4.5f
+                        else -> 1f
+                    }
+                }
+                else -> List(row.size) { 1f }
             }
         }
 
@@ -486,53 +510,22 @@ class AinuKeyboardService : InputMethodService() {
             canvas.drawColor(Color.rgb(224, 229, 237))
 
             val currentRows = rows()
-            val latin = latinMode
+            val latin = latinMode || symbolMode
             val topPadding = gridTop()
             val rowH = gridHeight() / currentRows.size
 
             for (r in currentRows.indices) {
                 val row = currentRows[r]
 
-                val weights = if (emojiMode) {
-                    if (r == currentRows.lastIndex) {
-                        row.map { key ->
-                            when (key) {
-                                "SPACE" -> 4.5f
-                                else -> 1f
-                            }
-                        }
-                    } else {
-                        List(row.size) { 1f }
-                    }
-                } else if (latin) {
-                    when (r) {
-                        0 -> List(row.size) { 1f }
-                        1 -> List(row.size) { 1f }
-                        2 -> row.map {
-                            if (it == "⇧" || it == "☺︎記" || it == "⌫") 1.4f else 1f
-                        }
-                        3 -> row.map {
-                            when (it) {
-                                "MODE", "↵" -> 1.2f
-                                "," , "." -> 0.8f
-                                "SPACE" -> 4.5f
-                                else -> 1f
-                            }
-                        }
-                        else -> List(row.size) { 1f }
-                    }
-                } else {
-                    List(row.size) { 1f }
-                }
-
+                val weights = rowWeights(row, r, currentRows.size)
                 val totalWeight = weights.sum()
-                val unitW = if (!emojiMode && latinMode && r == 1) {
+                val unitW = if (!emojiMode && !symbolMode && latinMode && r == 1) {
                     width.toFloat() / 10f
                 } else {
                     width.toFloat() / totalWeight
                 }
                 val rowWidth = width.toFloat()
-                val offsetX = if (!emojiMode && latinMode && r == 1) {
+                val offsetX = if (!emojiMode && !symbolMode && latinMode && r == 1) {
                     (rowWidth - rowWidth * totalWeight / 10f) / 2f
                 } else {
                     0f
@@ -553,10 +546,11 @@ class AinuKeyboardService : InputMethodService() {
 
                     val displayLabel = when (label) {
                         "UNDO" -> "↶"
-                        "SPACE" -> if (emojiMode || latin) "" else "␣"
+                        "SPACE" -> if (symbolMode && !emojiMode) "␣" else if (emojiMode || latin) "" else "␣"
                         "DIACRITICS" -> "゛゜"
                         "PUNCTUATION" -> "、"
                         "RETURN" -> when {
+                            symbolMode -> "123"
                             latinMode -> "ABC"
                             katakanaMode -> "アイウ"
                             else -> "あいう"
@@ -565,7 +559,7 @@ class AinuKeyboardService : InputMethodService() {
                         "⇧" -> if (capsLock || latinShift) "⇪" else "⇧"
                         else -> when {
                             !latin && !emojiMode && katakanaMode && label in kanaMap -> toKatakana(label)
-                            !emojiMode && latinMode && label.length == 1 && label[0].isLetter() ->
+                            !emojiMode && !symbolMode && latinMode && label.length == 1 && label[0].isLetter() ->
                                 if (latinShift || capsLock) label.uppercase() else label.lowercase()
                             else -> label
                         }
@@ -576,11 +570,15 @@ class AinuKeyboardService : InputMethodService() {
                             "RETURN", "⌫"
                         ) -> Color.rgb(204, 222, 241)
 
-                        latinMode && label in listOf(
+                        !emojiMode && symbolMode && label in listOf(
+                            "UNDO", "SPACE", "⌫", "↵", "☺︎記"
+                        ) -> Color.rgb(204, 222, 241)
+
+                        !symbolMode && latinMode && label in listOf(
                             "⇧", "⌫", "MODE", ",", ".", "↵"
                         ) -> Color.rgb(204, 222, 241)
 
-                        !latinMode && !emojiMode && label in listOf(
+                        !latinMode && !emojiMode && !symbolMode && label in listOf(
                             "SPACE", "↵", "▸", "⌫", "UNDO",
                             "◂", "☺︎記", "MODE"
                         ) -> Color.rgb(204, 222, 241)
@@ -608,14 +606,20 @@ class AinuKeyboardService : InputMethodService() {
                             label == "PUNCTUATION" -> dp(26).toFloat()
                             label == "◂" -> dp(32).toFloat()
                             label == "▸" -> dp(34).toFloat()
-                            label == "↵" -> dp(40).toFloat()
+                            label == "↵" -> dp(if (symbolMode) 32 else 40).toFloat()
                             label.length > 2 -> dp(14).toFloat()
                             else -> dp(22).toFloat()
                         }
 
+                        if (symbolMode && !emojiMode) {
+                            val maxWidth = (rect.width() - dp(4)).coerceAtLeast(1f)
+                            val measured = paint.measureText(displayLabel)
+                            if (measured > maxWidth) paint.textSize *= maxWidth / measured
+                        }
+
                         val textY = rect.centerY() -
                             (paint.ascent() + paint.descent()) / 2 +
-                            if (label == "↵") dp(-7).toFloat() else 0f
+                            if (label == "↵") dp(if (symbolMode) -4 else -7).toFloat() else 0f
 
                         if (label == "MODE") {
                             drawModeSwitchKey(canvas, rect)
@@ -638,7 +642,6 @@ class AinuKeyboardService : InputMethodService() {
             }
             drawToolbars(canvas)
             drawFlickPreview(canvas)
-            if (symbolPopupOpen) drawSymbolPopup(canvas)
         }
 
         private fun drawToolbars(canvas: Canvas) {
@@ -674,6 +677,7 @@ class AinuKeyboardService : InputMethodService() {
                 val side = minOf(dp(44).toFloat(), height - bottom - dp(6))
                 val buttonWidth = (width / 5f - 2f * dp(2)).coerceAtLeast(1f)
                 drawToolbarButton(canvas, "TOOL_REDO", width / 10f, cy, side, buttonWidth)
+                drawToolbarButton(canvas, "TOOL_SYMBOLS", width * 0.5f, cy, side, buttonWidth)
                 drawToolbarButton(canvas, "TOOL_PICKER", width * 0.9f, cy, side, buttonWidth)
             }
         }
@@ -687,11 +691,14 @@ class AinuKeyboardService : InputMethodService() {
                 cx + buttonWidth / 2f, cy + side / 2f)
             toolbarBounds[id] = rect
             val pressed = pressedKey == id
-            val background = if (pressed) Color.rgb(204, 222, 241) else Color.rgb(239, 242, 247)
+            val background = if (pressed) Color.rgb(204, 222, 241) else Color.rgb(224, 229, 237)
             val ink = Color.rgb(35, 43, 55)
-            toolbarPaint.style = Paint.Style.FILL
-            toolbarPaint.color = background
-            canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), toolbarPaint)
+            // Toolbar icons are transparent at rest; only a touch gets a brief highlight.
+            if (pressed) {
+                toolbarPaint.style = Paint.Style.FILL
+                toolbarPaint.color = background
+                canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), toolbarPaint)
+            }
             drawToolbarIcon(canvas, id, cx, cy, minOf(dp(23).toFloat(), side * 0.72f),
                 ink, background)
         }
@@ -734,6 +741,22 @@ class AinuKeyboardService : InputMethodService() {
         private fun drawToolbarIcon(
             canvas: Canvas, id: String, cx: Float, cy: Float, size: Float, ink: Int, background: Int
         ) {
+            if (id == "TOOL_SYMBOLS") {
+                val label = when {
+                    !symbolMode || emojiMode -> "123"
+                    latinMode -> "ABC"
+                    katakanaMode -> "ア"
+                    else -> "あ"
+                }
+                toolbarPaint.style = Paint.Style.FILL
+                toolbarPaint.typeface = Typeface.DEFAULT
+                toolbarPaint.color = ink
+                toolbarPaint.textAlign = Paint.Align.CENTER
+                toolbarPaint.textSize = size * 0.86f
+                canvas.drawText(label, cx,
+                    cy - (toolbarPaint.ascent() + toolbarPaint.descent()) / 2f, toolbarPaint)
+                return
+            }
             if (id == "TOOL_PASTE") {
                 drawClipboardIcon(canvas, cx, cy, size, ink)
                 return
@@ -897,96 +920,8 @@ class AinuKeyboardService : InputMethodService() {
             }
         }
 
-        // The popup is inset in the existing IME canvas, above the period key.
-        // It overlays the QWERTY grid rather than replacing it or growing the IME.
-        private fun symbolPopupGrid(): RectF? {
-            val margin = dp(4).toFloat()
-            val padding = dp(5).toFloat()
-            val bottom = gridTop() + gridHeight() * 0.75f - margin
-            val usableWidth = width - 2f * (margin + padding)
-            val usableHeight = bottom - margin - 2f * padding
-            if (usableWidth <= 0f || usableHeight <= 0f) return null
-            val cellWidth = minOf(dp(42).toFloat(), usableWidth / popupColumns)
-            val cellHeight = minOf(dp(38).toFloat(), usableHeight / popupRows)
-            val gridWidth = cellWidth * popupColumns
-            val gridHeight = cellHeight * popupRows
-            val minLeft = margin + padding
-            val maxLeft = (width - margin - padding - gridWidth).coerceAtLeast(minLeft)
-            val left = (popupAnchorX + cellWidth / 2f - gridWidth)
-                .coerceIn(minLeft, maxLeft)
-            val top = bottom - padding - gridHeight
-            return RectF(left, top, left + gridWidth, top + gridHeight)
-        }
-
-        private fun popupSymbolAt(x: Float, y: Float): String? {
-            val rect = symbolPopupGrid() ?: return null
-            if (!rect.contains(x, y)) return null
-            val col = ((x - rect.left) / (rect.width() / popupColumns))
-                .toInt().coerceIn(0, popupColumns - 1)
-            val row = ((y - rect.top) / (rect.height() / popupRows))
-                .toInt().coerceIn(0, popupRows - 1)
-            return popupSymbols.getOrNull(row * popupColumns + col)
-        }
-
-        private fun drawSymbolPopup(canvas: Canvas) {
-            val grid = symbolPopupGrid() ?: return
-            val padding = dp(5).toFloat()
-            val outer = RectF(grid).apply { inset(-padding, -padding) }
-            // Dim the underlying keyboard just enough to indicate modal selection.
-            canvas.drawColor(Color.argb(72, 35, 43, 55))
-            previewPaint.style = Paint.Style.FILL
-            previewPaint.color = Color.rgb(224, 229, 237)
-            canvas.drawRoundRect(outer, dp(12).toFloat(), dp(12).toFloat(), previewPaint)
-            previewPaint.style = Paint.Style.STROKE
-            previewPaint.strokeWidth = dp(1).coerceAtLeast(1).toFloat()
-            previewPaint.color = Color.rgb(110, 135, 165)
-            canvas.drawRoundRect(outer, dp(12).toFloat(), dp(12).toFloat(), previewPaint)
-
-            val cellW = grid.width() / popupColumns
-            val cellH = grid.height() / popupRows
-            val gap = minOf(dp(1).toFloat(), cellW * 0.06f, cellH * 0.06f)
-            for ((i, symbol) in popupSymbols.withIndex()) {
-                val x = grid.left + (i % popupColumns) * cellW
-                val y = grid.top + (i / popupColumns) * cellH
-                val tile = RectF(x + gap, y + gap, x + cellW - gap, y + cellH - gap)
-                val selected = symbol == popupSelection
-                previewPaint.style = Paint.Style.FILL
-                previewPaint.color = if (selected) Color.rgb(53, 100, 160) else Color.WHITE
-                val radius = minOf(dp(6).toFloat(), tile.height() / 4f)
-                canvas.drawRoundRect(tile, radius, radius, previewPaint)
-                previewPaint.color = if (selected) Color.WHITE else Color.rgb(35, 43, 55)
-                previewPaint.typeface = Typeface.DEFAULT
-                previewPaint.textAlign = Paint.Align.CENTER
-                previewPaint.textSize = minOf(dp(if (symbol == "☺︎記") 13 else 20).toFloat(),
-                    tile.height() * 0.72f)
-                val textWidth = previewPaint.measureText(symbol)
-                val maxWidth = (tile.width() - dp(3)).coerceAtLeast(1f)
-                if (textWidth > maxWidth) previewPaint.textSize *= maxWidth / textWidth
-                val baseline = tile.centerY() - (previewPaint.ascent() + previewPaint.descent()) / 2f
-                canvas.save()
-                canvas.clipRect(tile)
-                canvas.drawText(symbol, tile.centerX(), baseline, previewPaint)
-                canvas.restore()
-            }
-        }
-
-        fun dismissSymbolPopup() {
-            if (!symbolPopupOpen) return
-            symbolPopupOpen = false
-            popupSelection = null
-            invalidate()
-        }
-
-        private fun commitPopupSymbol(symbol: String) {
-            dismissSymbolPopup()
-            if (symbol == "☺︎記") handleKey(symbol, "") else insertText(symbol)
-        }
-
         private fun clearGesture() {
             removeCallbacks(spaceHold)
-            removeCallbacks(periodHold)
-            periodLongPressed = false
-            popupSelection = null
             pressedClipboardTimestamp = null
             activePointer = -1
             pressedKey = null
@@ -1004,54 +939,21 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val currentRows = rows()
-        val latin = latinMode
+        val latin = latinMode || symbolMode
         val topPadding = gridTop()
         val cellH = gridHeight() / currentRows.size
 
-        fun keyWeights(rowIndex: Int): List<Float> {
-            val row = currentRows[rowIndex]
-            if (emojiMode) {
-                return if (rowIndex == currentRows.lastIndex) {
-                    row.map { key ->
-                        if (key == "SPACE") 4.5f else 1f
-                    }
-                } else {
-                    List(row.size) { 1f }
-                }
-            }
-
-            return if (!latin) {
-                List(row.size) { 1f }
-            } else {
-                when (rowIndex) {
-                    0, 1 -> List(row.size) { 1f }
-                    2 -> row.map {
-                        if (it == "⇧" || it == "☺︎記" || it == "⌫") 1.4f else 1f
-                    }
-                    3 -> row.map {
-                        when (it) {
-                            "MODE", "↵" -> 1.2f
-                            ",", "." -> 0.8f
-                            "SPACE" -> 4.5f
-                            else -> 1f
-                        }
-                    }
-                    else -> List(row.size) { 1f }
-                }
-            }
-        }
-
         fun findColumn(rowIndex: Int, touchX: Float): Int {
             val row = currentRows[rowIndex]
-            val weights = keyWeights(rowIndex)
+            val weights = rowWeights(row, rowIndex, currentRows.size)
 
-            val unitW = if (!emojiMode && latinMode && rowIndex == 1) {
+            val unitW = if (!emojiMode && !symbolMode && latinMode && rowIndex == 1) {
                 width.toFloat() / 10f
             } else {
                 width.toFloat() / weights.sum()
             }
 
-            val offsetX = if (!emojiMode && latinMode && rowIndex == 1) {
+            val offsetX = if (!emojiMode && !symbolMode && latinMode && rowIndex == 1) {
                 width.toFloat() / 20f
             } else {
                 0f
@@ -1075,19 +977,6 @@ class AinuKeyboardService : InputMethodService() {
                 clearGesture()
                 startX = event.x
                 startY = event.y
-                if (symbolPopupOpen) {
-                    val symbol = popupSymbolAt(startX, startY)
-                    if (symbol == null) {
-                        dismissSymbolPopup()
-                    } else {
-                        activePointer = event.getPointerId(0)
-                        pressedKey = "SYMBOL_POPUP"
-                        popupSelection = symbol
-                        invalidate()
-                    }
-                    // Never pass a popup dismissal or selection through to a key beneath it.
-                    return true
-                }
                 if (startY < topPadding || startY >= gridBottom()) {
                     // Only a gesture that BEGINS on a toolbar can activate it.
                     // A key flick finishing in either strip never triggers a shortcut.
@@ -1126,8 +1015,6 @@ class AinuKeyboardService : InputMethodService() {
                 }
                 if (label == "SPACE") {
                     postDelayed(spaceHold, 350L)
-                } else if (label == "." && latinMode && !emojiMode) {
-                    postDelayed(periodHold, 350L)
                 }
                 invalidate()
                 return true
@@ -1136,16 +1023,10 @@ class AinuKeyboardService : InputMethodService() {
             MotionEvent.ACTION_MOVE -> {
                 val index = event.findPointerIndex(activePointer)
                 if (index < 0 || pressedKey == null) return true
-                if (symbolPopupOpen && (periodLongPressed || pressedKey == "SYMBOL_POPUP")) {
-                    popupSelection = popupSymbolAt(event.getX(index), event.getY(index))
-                    invalidate()
-                    return true
-                }
                 val dx = event.getX(index) - startX
                 val dy = event.getY(index) - startY
                 if (abs(dx) > dp(12) || abs(dy) > dp(12)) {
                     if (pressedKey == "SPACE") removeCallbacks(spaceHold)
-                    if (pressedKey == ".") removeCallbacks(periodHold)
                 }
                 val direction = flickDirection(dx, dy)
                 if (direction != previewDirection) {
@@ -1156,20 +1037,8 @@ class AinuKeyboardService : InputMethodService() {
             }
 
             MotionEvent.ACTION_UP -> {
-                if (symbolPopupOpen && (periodLongPressed || pressedKey == "SYMBOL_POPUP")) {
-                    val wasHold = periodLongPressed
-                    val correctPointer = event.getPointerId(event.actionIndex) == activePointer
-                    val symbol = if (correctPointer) popupSymbolAt(event.x, event.y) else null
-                    clearGesture()
-                    if (symbol != null) commitPopupSymbol(symbol)
-                    else if (!wasHold || !correctPointer) dismissSymbolPopup()
-                    // Releasing the initial hold below the panel leaves it open
-                    // for a subsequent tap. It never inserts a period.
-                    invalidate()
-                    return true
-                }
                 val label = pressedKey
-                val wasLongPress = spaceLongPressed || periodLongPressed
+                val wasLongPress = spaceLongPressed
                 val direction = flickDirection(event.x - startX, event.y - startY)
                 val correctPointer = event.getPointerId(event.actionIndex) == activePointer
                 val pasteStamp = pressedClipboardTimestamp
@@ -1200,7 +1069,6 @@ class AinuKeyboardService : InputMethodService() {
             MotionEvent.ACTION_POINTER_UP -> {
                 if (event.getPointerId(event.actionIndex) == activePointer) {
                     clearGesture()
-                    dismissSymbolPopup()
                     invalidate()
                 }
                 return true
@@ -1208,7 +1076,6 @@ class AinuKeyboardService : InputMethodService() {
 
             MotionEvent.ACTION_CANCEL -> {
                 clearGesture()
-                dismissSymbolPopup()
                 invalidate()
                 return true
             }
@@ -1513,7 +1380,9 @@ class AinuKeyboardService : InputMethodService() {
             }
 
             else -> {
-                if (latinMode) {
+                if (symbolMode) {
+                    insertText(label)
+                } else if (latinMode) {
                     if (label.length == 1 && label[0].isLetter()) {
                         val output = if (latinShift || capsLock) {
                             label.uppercase()
