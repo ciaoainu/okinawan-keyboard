@@ -8,7 +8,7 @@
 
         <service
             android:name=".AinuKeyboardService"
-            android:label="うちなーぐち"
+            android:label="12 キー"
             android:permission="android.permission.BIND_INPUT_METHOD"
             android:exported="true">
 
