@@ -797,9 +797,9 @@ class AinuKeyboardService : InputMethodService() {
         .flatten().distinct().map { base ->
             listOfNotNull(
                 base,
-                semiVoicedPairs.firstOrNull { it.first == base }?.second,
                 smallPairs.firstOrNull { it.first == base }?.second,
                 voicedPairs.firstOrNull { it.first == base }?.second,
+                semiVoicedPairs.firstOrNull { it.first == base }?.second,
                 if (base in glottalizableKana) base + chonMark else null
             )
         }.filter { it.size > 1 }
