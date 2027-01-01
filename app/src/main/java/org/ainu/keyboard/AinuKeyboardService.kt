@@ -1,11 +1,13 @@
 package org.ainu.keyboard
 
 import android.inputmethodservice.InputMethodService
-import android.graphics.Typeface
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.RectF
+import android.graphics.Typeface
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import android.view.View
 import android.view.ViewGroup
 import android.view.MotionEvent
@@ -51,10 +53,32 @@ class AinuKeyboardService : InputMethodService() {
                 "fonts/UchinaaSansPrototype04-Regular.otf"
             )
         }.getOrDefault(Typeface.DEFAULT)
+        private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
         private var startX = 0f
         private var startY = 0f
-        private var startRow = 0
-        private var startCol = 0
+        private var activePointer = -1
+        private var pressedKey: String? = null
+        private var previewChoices: List<String?>? = null
+        private var previewDirection = ""
+        private var previewAnchorX = 0f
+        private var previewAnchorY = 0f
+        private var spaceLongPressed = false
+
+        private val spaceHold = Runnable {
+            if (pressedKey == "SPACE" && !spaceLongPressed) {
+                val manager = this@AinuKeyboardService.getSystemService(
+                    Context.INPUT_METHOD_SERVICE
+                ) as? InputMethodManager
+                if (manager != null) {
+                    spaceLongPressed = true
+                    // Set this before opening the picker: Android may cancel the touch.
+                    previewChoices = null
+                    invalidate()
+                    manager.showInputMethodPicker()
+                }
+            }
+        }
 
         private val kanaRows = listOf(
             listOf("UNDO", "あ", "か", "さ", "⌫"),
@@ -266,12 +290,8 @@ class AinuKeyboardService : InputMethodService() {
                     if (displayLabel.isNotEmpty()) {
                         paint.typeface = if (!latin && !emojiMode &&
                             (label in kanaMap || label == "DIACRITICS" ||
-                             label == "PUNCTUATION" || label == "MODE")
-                        ) {
-                            uchinaaTypeface
-                        } else {
-                            Typeface.DEFAULT
-                        }
+                                label == "PUNCTUATION" || label == "MODE")
+                        ) uchinaaTypeface else Typeface.DEFAULT
                         paint.color = Color.rgb(35, 43, 55)
                         paint.textAlign = Paint.Align.CENTER
                         paint.textSize = when {
@@ -311,10 +331,81 @@ class AinuKeyboardService : InputMethodService() {
                     x += cellW
                 }
             }
+            drawFlickPreview(canvas)
         }
 
+        // The popup stays inside this Canvas so edge keys are never clipped by the IME window.
+        private fun drawFlickPreview(canvas: Canvas) {
+            val choices = previewChoices ?: return
+            if (choices.size != 5) return
+            val margin = dp(3).toFloat()
+            val cell = minOf(
+                dp(53).toFloat(), (width - 2 * margin) / 3f,
+                (height - 2 * margin) / 3f
+            )
+            if (cell <= 0f) return
+            val reach = cell * 1.5f
+            val cx = previewAnchorX.coerceIn(margin + reach, width - margin - reach)
+            val cy = previewAnchorY.coerceIn(margin + reach, height - margin - reach)
+            // Tap, left, up, right, down; identical to the actual input mappings.
+            val offsetsX = floatArrayOf(0f, -1f, 0f, 1f, 0f)
+            val offsetsY = floatArrayOf(0f, 0f, -1f, 0f, 1f)
+            val selectedIndex = flickIndex(previewDirection)
 
-        
+            for (i in choices.indices) {
+                val x = cx + cell * offsetsX[i]
+                val y = cy + cell * offsetsY[i]
+                val half = cell / 2f - dp(1).toFloat()
+                val rect = RectF(x - half, y - half, x + half, y + half)
+                val available = choices[i] != null
+                val selected = selectedIndex == i && available
+
+                previewPaint.style = Paint.Style.FILL
+                previewPaint.color = when {
+                    selected -> Color.rgb(53, 100, 160)
+                    available -> Color.WHITE
+                    else -> Color.rgb(230, 233, 239)
+                }
+                canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), previewPaint)
+                previewPaint.color = Color.rgb(110, 135, 165)
+                previewPaint.style = Paint.Style.STROKE
+                previewPaint.strokeWidth = dp(1).coerceAtLeast(1).toFloat()
+                canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), previewPaint)
+                previewPaint.style = Paint.Style.FILL
+
+                val value = choices[i] ?: "—"
+                previewPaint.typeface = if (available) uchinaaTypeface else Typeface.DEFAULT
+                previewPaint.color = when {
+                    selected -> Color.WHITE
+                    available -> Color.rgb(35, 43, 55)
+                    else -> Color.rgb(144, 151, 164)
+                }
+                previewPaint.textAlign = Paint.Align.CENTER
+                previewPaint.textSize = minOf(dp(28).toFloat(), cell * 0.58f)
+                val maxTextWidth = cell - dp(9)
+                val measured = previewPaint.measureText(value)
+                if (measured > maxTextWidth && maxTextWidth > 0) {
+                    previewPaint.textSize *= maxTextWidth / measured
+                }
+                val baseline = y - (previewPaint.ascent() + previewPaint.descent()) / 2f
+                canvas.drawText(value, x, baseline, previewPaint)
+            }
+        }
+
+        private fun clearGesture() {
+            removeCallbacks(spaceHold)
+            activePointer = -1
+            pressedKey = null
+            previewChoices = null
+            previewDirection = ""
+            spaceLongPressed = false
+        }
+
+        override fun onDetachedFromWindow() {
+            clearGesture()
+            super.onDetachedFromWindow()
+        }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val currentRows = rows()
         val latin = latinMode || numberMode
@@ -383,39 +474,71 @@ class AinuKeyboardService : InputMethodService() {
             return if (touchX < offsetX) 0 else row.lastIndex
         }
 
-        when (event.action) {
+        when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                clearGesture()
                 startX = event.x
                 startY = event.y
-                if (event.y < topPadding) {
-                    startRow = -1
-                    return true
-                }
+                if (startY < topPadding) return true
+                activePointer = event.getPointerId(0)
 
-                startRow = ((event.y - topPadding) / cellH)
-                    .toInt()
-                    .coerceIn(0, currentRows.lastIndex)
-                startCol = findColumn(startRow, event.x)
+                val startRow = ((startY - topPadding) / cellH)
+                    .toInt().coerceIn(0, currentRows.lastIndex)
+                val startCol = findColumn(startRow, startX)
+                val label = currentRows[startRow][startCol]
+                pressedKey = label
+
+                if (!latin && !emojiMode) {
+                    previewChoices = choicesForKey(label)
+                    previewAnchorX = (startCol + 0.5f) * width / currentRows[startRow].size
+                    previewAnchorY = topPadding + (startRow + 0.5f) * cellH
+                }
+                if (label == "SPACE") {
+                    postDelayed(spaceHold, 500L)
+                }
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                val index = event.findPointerIndex(activePointer)
+                if (index < 0 || pressedKey == null) return true
+                val dx = event.getX(index) - startX
+                val dy = event.getY(index) - startY
+                if (pressedKey == "SPACE" && (abs(dx) > dp(12) || abs(dy) > dp(12))) {
+                    removeCallbacks(spaceHold)
+                }
+                val direction = flickDirection(dx, dy)
+                if (direction != previewDirection) {
+                    previewDirection = direction
+                    invalidate()
+                }
                 return true
             }
 
             MotionEvent.ACTION_UP -> {
-                if (startRow < 0) return true
-                val dx = event.x - startX
-                val dy = event.y - startY
-                val threshold = dp(18).toFloat()
-
-                val direction = when {
-                    abs(dx) > abs(dy) && abs(dx) > threshold ->
-                        if (dx < 0) "left" else "right"
-
-                    abs(dy) > threshold ->
-                        if (dy < 0) "up" else "down"
-
-                    else -> ""
+                val label = pressedKey
+                val wasLongPress = spaceLongPressed
+                val direction = flickDirection(event.x - startX, event.y - startY)
+                val correctPointer = event.getPointerId(event.actionIndex) == activePointer
+                clearGesture()
+                if (label != null && correctPointer && !wasLongPress) {
+                    handleKey(label, direction)
                 }
+                invalidate()
+                return true
+            }
 
-                handleKey(currentRows[startRow][startCol], direction)
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.getPointerId(event.actionIndex) == activePointer) {
+                    clearGesture()
+                    invalidate()
+                }
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                clearGesture()
                 invalidate()
                 return true
             }
@@ -424,6 +547,40 @@ class AinuKeyboardService : InputMethodService() {
         return true
     }
 
+    }
+
+    private fun flickDirection(dx: Float, dy: Float): String {
+        val threshold = dp(18).toFloat()
+        return when {
+            abs(dx) > abs(dy) && abs(dx) > threshold -> if (dx < 0) "left" else "right"
+            abs(dy) > threshold -> if (dy < 0) "up" else "down"
+            else -> ""
+        }
+    }
+
+    private fun flickIndex(direction: String): Int = when (direction) {
+        "left" -> 1
+        "up" -> 2
+        "right" -> 3
+        "down" -> 4
+        else -> 0
+    }
+
+    private val punctuationChoices = listOf("、", "。", "?", "!", "・")
+
+    private fun choicesForKey(label: String): List<String?>? = when (label) {
+        "DIACRITICS" -> {
+            val before = modifierContext().orEmpty()
+            listOf(
+                cycleEdit(before)?.second,
+                transformEdit(before, "dakuten")?.second,
+                transformEdit(before, "small")?.second,
+                transformEdit(before, "handakuten")?.second,
+                transformEdit(before, "chon")?.second
+            )
+        }
+        "PUNCTUATION" -> punctuationChoices
+        else -> kanaMap[label]
     }
 
     private fun insertText(text: String) {
@@ -557,7 +714,7 @@ class AinuKeyboardService : InputMethodService() {
                 setInputView(onCreateInputView())
             }
 
-            "SPACE" -> insertText(" ")
+            "SPACE" -> insertText(if (!latinMode && !numberMode) "\u3000" else " ")
 
             "," -> insertText(",")
 
@@ -616,15 +773,7 @@ class AinuKeyboardService : InputMethodService() {
 
             "UNDO" -> undo()
 
-            "PUNCTUATION" -> insertText(
-                when (direction) {
-                    "left" -> "。"
-                    "up" -> "?"
-                    "right" -> "!"
-                    "down" -> "・"
-                    else -> "、"
-                }
-            )
+            "PUNCTUATION" -> insertText(punctuationChoices[flickIndex(direction)])
 
             "DIACRITICS" -> {
                 when (direction) {
@@ -654,13 +803,7 @@ class AinuKeyboardService : InputMethodService() {
                     }
                 } else {
                     val chars = kanaMap[label] ?: listOf(label)
-                    val index = when (direction) {
-                        "left" -> 1
-                        "up" -> 2
-                        "right" -> 3
-                        "down" -> 4
-                        else -> 0
-                    }
+                    val index = flickIndex(direction)
                     val output = chars.getOrElse(index) { chars[0] }
 
                     insertText(output)
@@ -670,54 +813,45 @@ class AinuKeyboardService : InputMethodService() {
     }
 
     
-    private fun transformPrevious(kind: String) {
-        val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(8, 0)?.toString() ?: return
-        if (before.isEmpty()) return
+    private fun modifierContext(): String? {
+        val ic = currentInputConnection ?: return null
+        if (!ic.getSelectedText(0).isNullOrEmpty()) return null
+        return ic.getTextBeforeCursor(8, 0)?.toString()
+    }
 
+    private fun transformEdit(before: String, kind: String): Pair<String, String>? {
         val mapping = when (kind) {
             "dakuten" -> voicedKana
             "handakuten" -> semiVoicedKana
             "small" -> smallKana
             "chon" -> chonKana
-            else -> return
+            else -> return null
         }
-
-        val previous = mapping.keys
-            .sortedByDescending { it.length }
-            .firstOrNull { before.endsWith(it) }
-            ?: return
-
-        val replacement = mapping[previous] ?: return
-        replacePreviousText(previous, replacement)
+        val previous = mapping.keys.sortedByDescending { it.length }
+            .firstOrNull { before.endsWith(it) } ?: return null
+        val replacement = mapping[previous] ?: return null
+        return previous to replacement
     }
 
-
-    
-    
-    private fun cyclePrevious() {
-        val ic = currentInputConnection ?: return
-        val before = ic.getTextBeforeCursor(8, 0)?.toString() ?: return
-        if (before.isEmpty()) return
-
-        val candidates = diacriticCycles
-            .flatten()
-            .distinct()
-            .sortedByDescending { it.length }
-
-        val previous = candidates.firstOrNull { before.endsWith(it) }
-            ?: return
-
-        val cycle = diacriticCycles.firstOrNull { previous in it }
-            ?: return
-
+    private fun cycleEdit(before: String): Pair<String, String>? {
+        val candidates = diacriticCycles.flatten().distinct().sortedByDescending { it.length }
+        val previous = candidates.firstOrNull { before.endsWith(it) } ?: return null
+        val cycle = diacriticCycles.firstOrNull { previous in it } ?: return null
         val index = cycle.indexOf(previous)
-        val replacement = cycle[(index + 1) % cycle.size]
+        return previous to cycle[(index + 1) % cycle.size]
+    }
 
+    private fun transformPrevious(kind: String) {
+        val before = modifierContext() ?: return
+        val (previous, replacement) = transformEdit(before, kind) ?: return
         replacePreviousText(previous, replacement)
     }
 
-
+    private fun cyclePrevious() {
+        val before = modifierContext() ?: return
+        val (previous, replacement) = cycleEdit(before) ?: return
+        replacePreviousText(previous, replacement)
+    }
 
     // Each row is tap, left, up, right, down.
     private val kanaMap = mapOf(
