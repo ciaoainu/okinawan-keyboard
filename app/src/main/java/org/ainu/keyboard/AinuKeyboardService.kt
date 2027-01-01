@@ -37,7 +37,7 @@ class AinuKeyboardService : InputMethodService() {
     private data class RedoEdit(val previous: String, val replacement: String,
         val signature: CursorSignature?)
     private val redoHistory = mutableListOf<RedoEdit>()
-    private var lastTypedText: String? = null
+    private var hasSelection = false
     private var activeKeyboard: KeyboardView? = null
     private var keyboardVisible = false
     private val clipboardSuggestionLifetime = 120_000L
@@ -45,20 +45,36 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        val start = attribute?.initialSelStart ?: -1
+        val end = attribute?.initialSelEnd ?: -1
+        hasSelection = start >= 0 && end >= 0 && start != end
         // A restart in the same editor (including an empty editor) is not
         // a new text field. Retain the edit history in that case.
         if (!restarting || hideClipboardPreview()) {
             clearEditHistory()
-            lastTypedText = null
         }
         if (!restarting) symbolMode = false
         activeKeyboard?.invalidate()
         if (keyboardVisible) activeKeyboard?.startClipboardUpdates()
     }
 
+    override fun onUpdateSelection(
+        oldSelStart: Int, oldSelEnd: Int, newSelStart: Int, newSelEnd: Int,
+        candidatesStart: Int, candidatesEnd: Int
+    ) {
+        super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd,
+            candidatesStart, candidatesEnd)
+        val selected = newSelStart >= 0 && newSelEnd >= 0 && newSelStart != newSelEnd
+        if (hasSelection != selected) {
+            hasSelection = selected
+            activeKeyboard?.invalidate()
+        }
+    }
+
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         keyboardVisible = true
+        activeKeyboard?.invalidate()
         activeKeyboard?.startClipboardUpdates()
     }
 
@@ -197,8 +213,8 @@ class AinuKeyboardService : InputMethodService() {
             manager?.primaryClipDescription?.timestamp
         }.getOrNull() else null
         if (ic.performContextMenuAction(android.R.id.paste)) {
+            hasSelection = false
             clearEditHistory()
-            lastTypedText = null
             if (timestamp != null && timestamp > 0L) dismissedClipboardTimestamp = timestamp
         }
     }
@@ -213,7 +229,14 @@ class AinuKeyboardService : InputMethodService() {
             ?.showInputMethodPicker()
     }
 
+    private fun toolbarEnabled(label: String): Boolean = when (label) {
+        "TOOL_CUT", "TOOL_COPY" -> hasSelection
+        "TOOL_REDO" -> redoHistory.isNotEmpty() && !hasSelection
+        else -> true
+    }
+
     private fun handleToolbarAction(label: String) {
+        if (!toolbarEnabled(label)) return
         if (label == "TOOL_PICKER") {
             showKeyboardPicker()
             return
@@ -231,20 +254,27 @@ class AinuKeyboardService : InputMethodService() {
         }
         val ic = currentInputConnection ?: return
         when (label) {
-            "TOOL_CUT" -> {
-                // Capture an ordinary selected deletion before delegating the cut
-                // to the editor so Undo can restore even an entirely cleared field.
-                val selected = if (hideClipboardPreview()) null
-                    else ic.getSelectedText(0)?.toString()
-                if (ic.performContextMenuAction(android.R.id.cut)) {
-                    if (!selected.isNullOrEmpty()) rememberEdit(selected, "")
-                    else {
-                        clearEditHistory()
-                        lastTypedText = null
+            "TOOL_CUT", "TOOL_COPY" -> {
+                if (!hasSelection) return
+                // Recheck the current editor immediately before copy/cut.
+                // A stale selection must never replace a useful clipboard with nothing.
+                val selected = runCatching { ic.getSelectedText(0) }.getOrNull()
+                if (selected.isNullOrEmpty()) {
+                    hasSelection = false
+                    activeKeyboard?.invalidate()
+                    return
+                }
+                if (label == "TOOL_COPY") {
+                    ic.performContextMenuAction(android.R.id.copy)
+                } else {
+                    val previous = if (hideClipboardPreview()) null else selected.toString()
+                    if (ic.performContextMenuAction(android.R.id.cut)) {
+                        if (previous != null) rememberEdit(previous, "")
+                        else clearEditHistory()
+                        hasSelection = false
                     }
                 }
             }
-            "TOOL_COPY" -> ic.performContextMenuAction(android.R.id.copy)
             "TOOL_ALL" -> ic.performContextMenuAction(android.R.id.selectAll)
             "TOOL_PASTE" -> pasteCurrentClipboard()
             "TOOL_REDO" -> redo()
@@ -677,7 +707,8 @@ class AinuKeyboardService : InputMethodService() {
                 val side = minOf(dp(44).toFloat(), height - bottom - dp(6))
                 val buttonWidth = (width / 5f - 2f * dp(2)).coerceAtLeast(1f)
                 drawToolbarButton(canvas, "TOOL_REDO", width / 10f, cy, side, buttonWidth)
-                drawToolbarButton(canvas, "TOOL_SYMBOLS", width * 0.5f, cy, side, buttonWidth)
+                val symbolsWidth = (width * 0.4f - 2f * dp(2)).coerceAtLeast(1f)
+                drawToolbarButton(canvas, "TOOL_SYMBOLS", width * 0.5f, cy, side, symbolsWidth)
                 drawToolbarButton(canvas, "TOOL_PICKER", width * 0.9f, cy, side, buttonWidth)
             }
         }
@@ -689,10 +720,11 @@ class AinuKeyboardService : InputMethodService() {
             if (side <= 0f || buttonWidth <= 0f) return
             val rect = RectF(cx - buttonWidth / 2f, cy - side / 2f,
                 cx + buttonWidth / 2f, cy + side / 2f)
-            toolbarBounds[id] = rect
-            val pressed = pressedKey == id
+            val enabled = toolbarEnabled(id)
+            if (enabled) toolbarBounds[id] = rect
+            val pressed = enabled && pressedKey == id
             val background = if (pressed) Color.rgb(204, 222, 241) else Color.rgb(224, 229, 237)
-            val ink = Color.rgb(35, 43, 55)
+            val ink = if (enabled) Color.rgb(35, 43, 55) else Color.rgb(145, 153, 165)
             // Toolbar icons are transparent at rest; only a touch gets a brief highlight.
             if (pressed) {
                 toolbarPaint.style = Paint.Style.FILL
@@ -753,8 +785,11 @@ class AinuKeyboardService : InputMethodService() {
                 toolbarPaint.color = ink
                 toolbarPaint.textAlign = Paint.Align.CENTER
                 toolbarPaint.textSize = size * 0.86f
+                // Wider label with a double-column touch area; no background at rest.
+                toolbarPaint.textScaleX = if (label == "123" || label == "ABC") 1.16f else 1f
                 canvas.drawText(label, cx,
                     cy - (toolbarPaint.ascent() + toolbarPaint.descent()) / 2f, toolbarPaint)
+                toolbarPaint.textScaleX = 1f
                 return
             }
             if (id == "TOOL_PASTE") {
@@ -1141,6 +1176,7 @@ class AinuKeyboardService : InputMethodService() {
     private fun clearEditHistory() {
         undoHistory.clear()
         redoHistory.clear()
+        activeKeyboard?.invalidate()
     }
 
     private fun cursorSignature(): CursorSignature? {
@@ -1153,14 +1189,14 @@ class AinuKeyboardService : InputMethodService() {
     }
 
     private fun rememberEdit(previous: String, replacement: String) {
+        hasSelection = false
         if (hideClipboardPreview()) {
             clearEditHistory()
-            lastTypedText = null
             return
         }
         redoHistory.clear()
+        activeKeyboard?.invalidate()
         if (previous == replacement) return
-        if (replacement.isNotEmpty()) lastTypedText = replacement
         undoHistory.add(previous to replacement)
         if (undoHistory.size > 100) undoHistory.removeAt(0)
     }
@@ -1243,12 +1279,8 @@ class AinuKeyboardService : InputMethodService() {
     private fun redo() {
         val ic = currentInputConnection ?: return
         if (hideClipboardPreview()) return
-        // Redo takes priority. With no pending redo, repeat the latest
-        // nonempty text insertion in the current editor (never a deletion).
-        if (redoHistory.isEmpty()) {
-            lastTypedText?.let { insertText(it) }
-            return
-        }
+        // Redo only replays a previously undone edit.
+        if (redoHistory.isEmpty()) return
         if (!ic.getSelectedText(0).isNullOrEmpty()) return
         val entry = redoHistory.last()
         val signature = cursorSignature()
@@ -1269,7 +1301,6 @@ class AinuKeyboardService : InputMethodService() {
             }
             redoHistory.removeAt(redoHistory.lastIndex)
             undoHistory.add(entry.previous to entry.replacement)
-            if (entry.replacement.isNotEmpty()) lastTypedText = entry.replacement
             if (undoHistory.size > 100) undoHistory.removeAt(0)
         } finally {
             ic.endBatchEdit()
