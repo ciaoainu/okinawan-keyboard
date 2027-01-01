@@ -6,6 +6,20 @@
         android:allowBackup="false"
         android:supportsRtl="true">
 
+        <activity
+            android:name=".OkinawanEditorActivity"
+            android:label="うちなーぐち"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize">
+
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+        </activity>
+
         <service
             android:name=".AinuKeyboardService"
             android:label="12 キー"
