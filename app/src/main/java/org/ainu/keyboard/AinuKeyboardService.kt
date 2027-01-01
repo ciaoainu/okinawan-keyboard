@@ -714,7 +714,7 @@ class AinuKeyboardService : InputMethodService() {
                 setInputView(onCreateInputView())
             }
 
-            "SPACE" -> insertText(if (!latinMode && !numberMode) "\u3000" else " ")
+            "SPACE" -> insertText(if (!latinMode && !numberMode) "\u2002" else " ")
 
             "," -> insertText(",")
 
