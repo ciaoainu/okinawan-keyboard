@@ -6,9 +6,6 @@ import android.graphics.Paint
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.Typeface
-import android.graphics.drawable.ColorDrawable
-import android.view.Gravity
-import android.widget.PopupWindow
 import android.content.Context
 import android.content.ClipboardManager
 import android.content.ClipDescription
@@ -36,6 +33,8 @@ class AinuKeyboardService : InputMethodService() {
     private val undoHistory = mutableListOf<Pair<String, String>>()
     private var activeKeyboard: KeyboardView? = null
     private var keyboardVisible = false
+    private val clipboardSuggestionLifetime = 120_000L
+    private var dismissedClipboardTimestamp: Long? = null
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
@@ -81,11 +80,12 @@ class AinuKeyboardService : InputMethodService() {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
 
-    // Four-row modes share the same height; emoji has more rows.
-    // Keep the 54 dp toolbar permanently below the keys for full-size flick previews.
-    private fun keyAreaHeight(): Int = dp((if (emojiMode) 300 else 250) + 4)
-    private fun toolbarHeight(): Int = dp(54)
-    private fun keyboardHeight(): Int = keyAreaHeight() + toolbarHeight()
+    // Keep an equal, permanent clearance above and below the key grid.
+    // The top clearance hosts a transient clipboard suggestion; both clearances
+    // allow edge-row flick previews without resizing or moving the keyboard.
+    private fun keyAreaHeight(): Int = dp(if (emojiMode) 300 else 250)
+    private fun edgeClearance(): Int = dp(48)
+    private fun keyboardHeight(): Int = keyAreaHeight() + 2 * edgeClearance()
 
     private fun clipboardManager(): ClipboardManager? =
         getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -112,34 +112,42 @@ class AinuKeyboardService : InputMethodService() {
         Build.VERSION.SDK_INT >= 24 &&
             description?.extras?.getBoolean("android.content.extra.IS_SENSITIVE", false) == true
 
-    private fun pasteClipboard() {
-        val ic = currentInputConnection ?: return
-        // For ordinary plain text, use the same insertion/undo path as typing.
-        // Never read/store the contents of flagged sensitive clips for preview or undo.
-        if (!hideClipboardPreview()) {
-            val manager = clipboardManager()
-            val plainText = runCatching {
-                val description = manager?.primaryClipDescription
-                if (manager == null || description == null || isSensitiveClip(description)) {
-                    null
-                } else {
-                    val clip = manager.primaryClip
-                    if (clip != null && clip.itemCount == 1 && !isSensitiveClip(clip.description)) {
-                        val item = clip.getItemAt(0)
-                        if (item.htmlText == null && item.uri == null && item.intent == null) {
-                            item.text?.toString()
-                        } else null
-                    } else null
-                }
-            }.getOrNull()
-            if (plainText != null) {
-                insertText(plainText)
-                return
-            }
+    // Android provides the actual clipboard copy time on API 26 and later.
+    // Do not guess whether an old clipboard entry is recent on older Android.
+    private fun recentClipboardTimestamp(description: ClipDescription?): Long? {
+        if (Build.VERSION.SDK_INT < 26 || description == null ||
+            isSensitiveClip(description) || hideClipboardPreview()
+        ) return null
+        val timestamp = description.timestamp
+        val age = System.currentTimeMillis() - timestamp
+        return timestamp.takeIf {
+            it > 0L && age >= 0L && age < clipboardSuggestionLifetime &&
+                it != dismissedClipboardTimestamp
         }
-        // Let the editor handle private, rich, or inaccessible clipboard data itself.
-        undoHistory.clear()
-        ic.performContextMenuAction(android.R.id.paste)
+    }
+
+    private fun pasteClipboard(expectedTimestamp: Long): Boolean {
+        val ic = currentInputConnection ?: return false
+        // Re-read and validate the same fresh, non-sensitive text at tap time.
+        // Never paste a newer or private clip in place of a visible suggestion.
+        val manager = clipboardManager() ?: return false
+        val text = runCatching {
+            if (recentClipboardTimestamp(manager.primaryClipDescription) != expectedTimestamp) {
+                null
+            } else {
+                val clip = manager.primaryClip
+                if (clip != null && clip.itemCount == 1 &&
+                    recentClipboardTimestamp(clip.description) == expectedTimestamp
+                ) clip.getItemAt(0).text?.toString() else null
+            }
+        }.getOrNull() ?: return false
+        if (text.isBlank()) return false
+
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        if (!ic.commitText(text, 1)) return false
+        rememberEdit(selected, text)
+        dismissedClipboardTimestamp = expectedTimestamp
+        return true
     }
 
     private inner class KeyboardView : View(this@AinuKeyboardService) {
@@ -154,8 +162,10 @@ class AinuKeyboardService : InputMethodService() {
         private val toolbarPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         private val clipboardBounds = RectF()
         private var clipboardTextPreview: String? = null
-        private var clipboardAvailable = false
+        private var clipboardTimestamp: Long? = null
+        private var pressedClipboardTimestamp: Long? = null
         private var clipboardListening = false
+        private val expireClipboardSuggestion = Runnable { refreshClipboard() }
         private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener {
             post { if (clipboardListening && keyboardVisible) refreshClipboard() }
         }
@@ -179,8 +189,7 @@ class AinuKeyboardService : InputMethodService() {
                 runCatching { clipboardManager()?.removePrimaryClipChangedListener(clipboardListener) }
             }
             clipboardListening = false
-            clipboardTextPreview = null
-            clipboardAvailable = false
+            clearClipboardSuggestion()
             invalidate()
         }
 
@@ -190,27 +199,40 @@ class AinuKeyboardService : InputMethodService() {
             if (keyboardVisible) startClipboardUpdates()
         }
 
-        private fun refreshClipboard() {
+        private fun clearClipboardSuggestion() {
+            removeCallbacks(expireClipboardSuggestion)
             clipboardTextPreview = null
-            clipboardAvailable = false
-            if (!keyboardVisible || !isAttachedToWindow) {
+            clipboardTimestamp = null
+            clipboardBounds.setEmpty()
+        }
+
+        private fun refreshClipboard() {
+            clearClipboardSuggestion()
+            if (!keyboardVisible || !isAttachedToWindow || hideClipboardPreview()) {
                 invalidate()
                 return
             }
             val manager = clipboardManager()
             if (manager != null) runCatching {
-                val description = manager.primaryClipDescription
-                clipboardAvailable = description != null
-                if (description != null && !hideClipboardPreview() && !isSensitiveClip(description)) {
+                val timestamp = recentClipboardTimestamp(manager.primaryClipDescription)
+                if (timestamp != null) {
                     val clip = manager.primaryClip
-                    if (clip != null && clip.itemCount > 0 && !isSensitiveClip(clip.description)) {
+                    if (clip != null && clip.itemCount == 1 &&
+                        recentClipboardTimestamp(clip.description) == timestamp
+                    ) {
                         val text = clip.getItemAt(0).text?.toString()
-                        if (!text.isNullOrEmpty()) {
-                            // Truncate only the displayed preview; pasting retrieves the entire clip.
+                        if (!text.isNullOrBlank()) {
+                            // Only the visible label is shortened. The tap inserts the full text.
                             val count = Character.codePointCount(text, 0, text.length)
                             val end = Character.offsetByCodePoints(text, 0, minOf(count, 64))
                             val snippet = text.substring(0, end).replace(Regex("[\\r\\n\\t]+"), " ").trim()
-                            if (snippet.isNotEmpty()) clipboardTextPreview = snippet + if (end < text.length) "…" else ""
+                            val remaining = clipboardSuggestionLifetime -
+                                (System.currentTimeMillis() - timestamp)
+                            if (snippet.isNotEmpty() && remaining > 0L) {
+                                clipboardTextPreview = snippet + if (end < text.length) "…" else ""
+                                clipboardTimestamp = timestamp
+                                postDelayed(expireClipboardSuggestion, remaining)
+                            }
                         }
                     }
                 }
@@ -227,8 +249,6 @@ class AinuKeyboardService : InputMethodService() {
         private var previewAnchorX = 0f
         private var previewAnchorY = 0f
         private var spaceLongPressed = false
-        private var floatingPreview: PopupWindow? = null
-        private var floatingPreviewView: View? = null
 
         private val spaceHold = Runnable {
             if (pressedKey == "SPACE" && !spaceLongPressed) {
@@ -289,13 +309,19 @@ class AinuKeyboardService : InputMethodService() {
             }
         }
 
-        private fun contentHeight(): Float = minOf(
-            keyAreaHeight().toFloat(), (height - toolbarHeight()).coerceAtLeast(0).toFloat()
-        )
+        // Use the very same centered grid geometry for drawing and hit testing.
+        // In a constrained window, scale the clearance down with available height.
+        private fun gridHeight(): Float {
+            val clearance = minOf(edgeClearance().toFloat(), height * 0.14f)
+            return minOf(keyAreaHeight().toFloat(), (height - 2f * clearance).coerceAtLeast(0f))
+        }
+
+        private fun gridTop(): Float = (height - gridHeight()) / 2f
+        private fun gridBottom(): Float = gridTop() + gridHeight()
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val measuredWidth = MeasureSpec.getSize(widthMeasureSpec)
-            setMeasuredDimension(measuredWidth, keyboardHeight())
+            setMeasuredDimension(measuredWidth, resolveSize(keyboardHeight(), heightMeasureSpec))
         }
 
         
@@ -351,8 +377,8 @@ class AinuKeyboardService : InputMethodService() {
 
             val currentRows = rows()
             val latin = latinMode || numberMode
-            val topPadding = dp(4).toFloat()
-            val rowH = (contentHeight() - topPadding) / currentRows.size
+            val topPadding = gridTop()
+            val rowH = gridHeight() / currentRows.size
 
             for (r in currentRows.indices) {
                 val row = currentRows[r]
@@ -505,20 +531,17 @@ class AinuKeyboardService : InputMethodService() {
 
         private fun drawClipboardToolbar(canvas: Canvas) {
             clipboardBounds.setEmpty()
-            val top = contentHeight()
-            val availableHeight = height - top
+            val availableHeight = gridTop()
             if (availableHeight <= 0f) return
-
-            // The toolbar doubles as the permanent lower flick-preview clearance. Do
-            // not draw a competing clipboard chip underneath an open bottom-row cross.
+            val value = clipboardTextPreview ?: return
+            // Clear the suggestion visually when a top-row preview overlaps the
+            // upper clearance. The lower clearance remains completely unobstructed.
             if (previewChoices != null &&
-                (pressedKey == "DIACRITICS" || pressedKey == "わ" || pressedKey == "PUNCTUATION")
+                previewAnchorY - 1.5f * previewCellSize() < availableHeight
             ) return
 
-            val value = clipboardTextPreview ?: "Paste"
-            val enabled = clipboardAvailable
             toolbarPaint.style = Paint.Style.FILL
-            toolbarPaint.typeface = if (clipboardTextPreview != null) uchinaaTypeface else Typeface.DEFAULT
+            toolbarPaint.typeface = uchinaaTypeface
             toolbarPaint.textSize = dp(16).toFloat()
             toolbarPaint.textAlign = Paint.Align.LEFT
             val iconSide = dp(22).toFloat()
@@ -528,19 +551,15 @@ class AinuKeyboardService : InputMethodService() {
             val chipWidth = (toolbarPaint.measureText(value) + iconSide + 3f * padding)
                 .coerceIn(minChipWidth, maxChipWidth)
             val chipHeight = minOf(dp(44).toFloat(), availableHeight - dp(6)).coerceAtLeast(1f)
-            val cy = top + availableHeight / 2f
+            val cy = availableHeight / 2f
             clipboardBounds.set(
                 width / 2f - chipWidth / 2f, cy - chipHeight / 2f,
                 width / 2f + chipWidth / 2f, cy + chipHeight / 2f
             )
             val active = pressedKey == "PASTE"
-            toolbarPaint.color = when {
-                active -> Color.rgb(204, 222, 241)
-                enabled -> Color.WHITE
-                else -> Color.rgb(239, 242, 247)
-            }
+            toolbarPaint.color = if (active) Color.rgb(204, 222, 241) else Color.WHITE
             canvas.drawRoundRect(clipboardBounds, dp(13).toFloat(), dp(13).toFloat(), toolbarPaint)
-            val ink = if (enabled) Color.rgb(35, 43, 55) else Color.rgb(116, 128, 143)
+            val ink = Color.rgb(35, 43, 55)
             val iconX = clipboardBounds.left + padding + iconSide / 2f
             drawClipboardIcon(canvas, iconX, cy, iconSide, ink)
             val textX = clipboardBounds.left + 2f * padding + iconSide
@@ -566,69 +585,20 @@ class AinuKeyboardService : InputMethodService() {
             toolbarPaint.style = Paint.Style.FILL
         }
 
-        private fun previewCellWidth(): Float {
+        private fun previewCellSize(): Float {
             val margin = dp(3).toFloat()
             val horizontalRoom = minOf(previewAnchorX, width - previewAnchorX) - margin
-            return minOf(dp(53).toFloat(), horizontalRoom / 1.5f).coerceAtLeast(0f)
-        }
-
-        // For the top row, a non-interactive floating window can extend above the IME.
-        // If a device does not allow it, the centered compact Canvas preview is the fallback.
-        private fun showFloatingTopPreview() {
-            if (Build.VERSION.SDK_INT < 29 || previewChoices == null || windowToken == null) return
-            val cell = previewCellWidth()
-            val margin = dp(3).toFloat()
-            if (cell <= 0f || previewAnchorY >= 1.5f * cell + margin) return
-            val popupSize = (3f * cell + 2f * margin).toInt().coerceAtLeast(1)
-            val content = object : View(this@AinuKeyboardService) {
-                override fun onDraw(canvas: Canvas) {
-                    super.onDraw(canvas)
-                    renderFlickPreview(canvas, width / 2f, height / 2f, cell, cell, cell, cell)
-                }
-            }
-            val popup = PopupWindow(content, popupSize, popupSize, false).apply {
-                isTouchable = false
-                isOutsideTouchable = false
-                isClippingEnabled = false
-                // Absolute screen coordinates, not coordinates clamped to the keyboard window.
-                setIsLaidOutInScreen(true)
-                setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
-                animationStyle = 0
-            }
-            val location = IntArray(2)
-            getLocationOnScreen(location)
-            val x = (location[0] + previewAnchorX - popupSize / 2f).toInt()
-            val y = (location[1] + previewAnchorY - popupSize / 2f).toInt()
-            // Avoid trying to overlap the physical top of the display in landscape, etc.
-            if (y < 0) return
-            try {
-                popup.showAtLocation(this, Gravity.TOP or Gravity.LEFT, x, y)
-                floatingPreview = popup
-                floatingPreviewView = content
-            } catch (_: RuntimeException) {
-                // The device or embedding window may disallow a floating preview.
-                if (popup.isShowing) popup.dismiss()
-                floatingPreview = null
-                floatingPreviewView = null
-            }
+            val verticalRoom = minOf(previewAnchorY, height - previewAnchorY) - margin
+            // Always use square tiles, centered on the key, even in a small window.
+            return minOf(dp(48).toFloat(), horizontalRoom / 1.5f, verticalRoom / 1.5f)
+                .coerceAtLeast(0f)
         }
 
         private fun drawFlickPreview(canvas: Canvas) {
-            if (previewChoices == null || floatingPreview?.isShowing == true) return
-            val cell = previewCellWidth()
+            if (previewChoices == null) return
+            val cell = previewCellSize()
             if (cell <= 0f) return
-            val margin = dp(3).toFloat()
-            val above = previewAnchorY - margin
-            val below = height - previewAnchorY - margin
-            // Keep the popup CENTER exactly on the pressed key. Unlike the previous
-            // version, never move the center up or down to fit the window.
-            // The arm(s) nearest an edge are compressed vertically when necessary.
-            val centerH = minOf(cell, minOf(above, below) * 0.75f).coerceAtLeast(0f)
-            val upperH = minOf(cell, above - centerH / 2f).coerceAtLeast(0f)
-            val lowerH = minOf(cell, below - centerH / 2f).coerceAtLeast(0f)
-            if (centerH <= 0f || upperH <= 0f || lowerH <= 0f) return
-            renderFlickPreview(canvas, previewAnchorX, previewAnchorY, cell, centerH, upperH, lowerH)
+            renderFlickPreview(canvas, previewAnchorX, previewAnchorY, cell, cell, cell, cell)
         }
 
         private fun renderFlickPreview(
@@ -705,9 +675,7 @@ class AinuKeyboardService : InputMethodService() {
 
         private fun clearGesture() {
             removeCallbacks(spaceHold)
-            floatingPreview?.dismiss()
-            floatingPreview = null
-            floatingPreviewView = null
+            pressedClipboardTimestamp = null
             activePointer = -1
             pressedKey = null
             previewChoices = null
@@ -725,8 +693,8 @@ class AinuKeyboardService : InputMethodService() {
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val currentRows = rows()
         val latin = latinMode || numberMode
-        val topPadding = dp(4).toFloat()
-        val cellH = (contentHeight() - topPadding) / currentRows.size
+        val topPadding = gridTop()
+        val cellH = gridHeight() / currentRows.size
 
         fun keyWeights(rowIndex: Int): List<Float> {
             val row = currentRows[rowIndex]
@@ -795,16 +763,19 @@ class AinuKeyboardService : InputMethodService() {
                 clearGesture()
                 startX = event.x
                 startY = event.y
-                if (startY < topPadding) return true
-                if (startY >= contentHeight()) {
-                    // The permanent strip is not part of the four-row keyboard grid.
-                    if (clipboardBounds.contains(startX, startY)) {
+                if (startY < topPadding) {
+                    val stamp = clipboardTimestamp
+                    if (stamp != null && clipboardBounds.contains(startX, startY)) {
                         activePointer = event.getPointerId(0)
                         pressedKey = "PASTE"
+                        pressedClipboardTimestamp = stamp
                         invalidate()
                     }
                     return true
                 }
+                // The lower clearance contains no controls. A flick may finish there,
+                // but a new tap there must never type a character.
+                if (startY >= gridBottom()) return true
                 if (cellH <= 0f) return true
                 activePointer = event.getPointerId(0)
 
@@ -818,7 +789,6 @@ class AinuKeyboardService : InputMethodService() {
                     previewChoices = choicesForKey(label)
                     previewAnchorX = (startCol + 0.5f) * width / currentRows[startRow].size
                     previewAnchorY = topPadding + (startRow + 0.5f) * cellH
-                    showFloatingTopPreview()
                 }
                 if (label == "SPACE") {
                     postDelayed(spaceHold, 350L)
@@ -838,7 +808,6 @@ class AinuKeyboardService : InputMethodService() {
                 val direction = flickDirection(dx, dy)
                 if (direction != previewDirection) {
                     previewDirection = direction
-                    floatingPreviewView?.invalidate()
                     invalidate()
                 }
                 return true
@@ -849,10 +818,17 @@ class AinuKeyboardService : InputMethodService() {
                 val wasLongPress = spaceLongPressed
                 val direction = flickDirection(event.x - startX, event.y - startY)
                 val correctPointer = event.getPointerId(event.actionIndex) == activePointer
-                val validPasteTap = label != "PASTE" || clipboardBounds.contains(event.x, event.y)
+                val pasteStamp = pressedClipboardTimestamp
+                val validPasteTap = label == "PASTE" && pasteStamp != null &&
+                    pasteStamp == clipboardTimestamp && clipboardBounds.contains(event.x, event.y)
                 clearGesture()
-                if (label != null && correctPointer && !wasLongPress && validPasteTap) {
-                    handleKey(label, direction)
+                if (label != null && correctPointer && !wasLongPress) {
+                    if (label == "PASTE") {
+                        if (validPasteTap && pasteStamp != null) pasteClipboard(pasteStamp)
+                        refreshClipboard()
+                    } else {
+                        handleKey(label, direction)
+                    }
                 }
                 invalidate()
                 return true
@@ -992,10 +968,6 @@ class AinuKeyboardService : InputMethodService() {
 
 
     private fun handleKey(label: String, direction: String) {
-        if (label == "PASTE") {
-            pasteClipboard()
-            return
-        }
         if (label == "☺︎記" && !emojiMode) {
             returnToLatin = latinMode || numberMode
             emojiMode = true
