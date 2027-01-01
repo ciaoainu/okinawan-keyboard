@@ -40,13 +40,16 @@ class AinuKeyboardService : InputMethodService() {
         return KeyboardView().apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp((if (emojiMode) 340 else if (latinMode || numberMode) 300 else 250) + 4)
+                baseKeyboardHeight()
             )
         }
     }
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).toInt()
+
+    private fun baseKeyboardHeight(): Int =
+        dp((if (emojiMode) 340 else if (latinMode || numberMode) 300 else 250) + 4)
 
     private inner class KeyboardView : View(this@AinuKeyboardService) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -60,6 +63,8 @@ class AinuKeyboardService : InputMethodService() {
 
         private var startX = 0f
         private var startY = 0f
+        private var startRawX = 0f
+        private var startRawY = 0f
         private var activePointer = -1
         private var pressedKey: String? = null
         private var previewChoices: List<String?>? = null
@@ -69,6 +74,32 @@ class AinuKeyboardService : InputMethodService() {
         private var spaceLongPressed = false
         private var floatingPreview: PopupWindow? = null
         private var floatingPreviewView: View? = null
+
+        // 54 dp ensures the 53 dp square cross has enough clearance below the key.
+        // This strip is reserved only during a sustained bottom-row preview.
+        private var bottomExpanded = false
+        private var bottomPreviewPending = false
+        private var compactFallbackAllowed = false
+        private val bottomGutter = dp(54)
+        private val bottomPreviewKeys = setOf("DIACRITICS", "わ", "PUNCTUATION")
+
+        private val allowCompactFallback = Runnable {
+            // Some Android layouts may decline to resize an IME during a gesture.
+            if (bottomExpanded) {
+                compactFallbackAllowed = true
+                invalidate()
+            }
+        }
+
+        private val expandBottomPreview = Runnable {
+            val key = pressedKey
+            if (bottomPreviewPending && key != null && key in bottomPreviewKeys) {
+                bottomPreviewPending = false
+                compactFallbackAllowed = false
+                setBottomExpanded(true)
+                postDelayed(allowCompactFallback, 180L)
+            }
+        }
 
         private val spaceHold = Runnable {
             if (pressedKey == "SPACE" && !spaceLongPressed) {
@@ -129,11 +160,39 @@ class AinuKeyboardService : InputMethodService() {
             }
         }
 
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val desiredHeight = dp((if (emojiMode) 340 else if (latinMode || numberMode) 300 else 250) + 4)
-            val measuredWidth = MeasureSpec.getSize(widthMeasureSpec)
-            setMeasuredDimension(measuredWidth, desiredHeight)
+        private fun desiredKeyboardHeight(): Int =
+            baseKeyboardHeight() + if (bottomExpanded) bottomGutter else 0
+
+        // The extra strip never changes the size or local position of the original keys.
+        private fun contentHeight(): Float = minOf(height, baseKeyboardHeight()).toFloat()
+
+        private fun setBottomExpanded(expanded: Boolean) {
+            if (bottomExpanded == expanded) return
+            bottomExpanded = expanded
+            val params = layoutParams
+            if (params != null) {
+                params.height = desiredKeyboardHeight()
+                layoutParams = params
+            } else {
+                requestLayout()
+            }
+            invalidate()
         }
+
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val measuredWidth = MeasureSpec.getSize(widthMeasureSpec)
+            setMeasuredDimension(measuredWidth, desiredKeyboardHeight())
+        }
+
+        // Android can shift an IME window upwards during a resize. Use screen-space
+        // coordinates, so a stationary finger is still a tap and not an upward flick.
+        private fun rawX(event: MotionEvent, index: Int): Float =
+            if (Build.VERSION.SDK_INT >= 29) event.getRawX(index)
+            else event.rawX + event.getX(index) - event.x
+
+        private fun rawY(event: MotionEvent, index: Int): Float =
+            if (Build.VERSION.SDK_INT >= 29) event.getRawY(index)
+            else event.rawY + event.getY(index) - event.y
 
         
         private fun drawModeSwitchKey(
@@ -189,7 +248,7 @@ class AinuKeyboardService : InputMethodService() {
             val currentRows = rows()
             val latin = latinMode || numberMode
             val topPadding = dp(4).toFloat()
-            val rowH = (height.toFloat() - topPadding) / currentRows.size
+            val rowH = (contentHeight() - topPadding) / currentRows.size
 
             for (r in currentRows.indices) {
                 val row = currentRows[r]
@@ -389,6 +448,10 @@ class AinuKeyboardService : InputMethodService() {
 
         private fun drawFlickPreview(canvas: Canvas) {
             if (previewChoices == null || floatingPreview?.isShowing == true) return
+            // Hide the compact preview while the temporary gutter is being requested.
+            // A delayed fallback keeps typing usable if the device refuses the resize.
+            if (bottomPreviewPending) return
+            if (bottomExpanded && height < desiredKeyboardHeight() && !compactFallbackAllowed) return
             val cell = previewCellWidth()
             if (cell <= 0f) return
             val margin = dp(3).toFloat()
@@ -478,6 +541,11 @@ class AinuKeyboardService : InputMethodService() {
 
         private fun clearGesture() {
             removeCallbacks(spaceHold)
+            removeCallbacks(expandBottomPreview)
+            removeCallbacks(allowCompactFallback)
+            bottomPreviewPending = false
+            compactFallbackAllowed = false
+            setBottomExpanded(false)
             floatingPreview?.dismiss()
             floatingPreview = null
             floatingPreviewView = null
@@ -497,7 +565,7 @@ class AinuKeyboardService : InputMethodService() {
         val currentRows = rows()
         val latin = latinMode || numberMode
         val topPadding = dp(4).toFloat()
-        val cellH = (height.toFloat() - topPadding) / currentRows.size
+        val cellH = (contentHeight() - topPadding) / currentRows.size
 
         fun keyWeights(rowIndex: Int): List<Float> {
             val row = currentRows[rowIndex]
@@ -566,7 +634,10 @@ class AinuKeyboardService : InputMethodService() {
                 clearGesture()
                 startX = event.x
                 startY = event.y
-                if (startY < topPadding) return true
+                startRawX = rawX(event, 0)
+                startRawY = rawY(event, 0)
+                // The temporary strip is not another row of keys.
+                if (cellH <= 0f || startY < topPadding || startY >= contentHeight()) return true
                 activePointer = event.getPointerId(0)
 
                 val startRow = ((startY - topPadding) / cellH)
@@ -579,7 +650,13 @@ class AinuKeyboardService : InputMethodService() {
                     previewChoices = choicesForKey(label)
                     previewAnchorX = (startCol + 0.5f) * width / currentRows[startRow].size
                     previewAnchorY = topPadding + (startRow + 0.5f) * cellH
-                    showFloatingTopPreview()
+                    if (startRow == currentRows.lastIndex && label in bottomPreviewKeys) {
+                        // Avoid expanding on very fast taps, which do not need a preview.
+                        bottomPreviewPending = true
+                        postDelayed(expandBottomPreview, 100L)
+                    } else {
+                        showFloatingTopPreview()
+                    }
                 }
                 if (label == "SPACE") {
                     postDelayed(spaceHold, 350L)
@@ -591,8 +668,8 @@ class AinuKeyboardService : InputMethodService() {
             MotionEvent.ACTION_MOVE -> {
                 val index = event.findPointerIndex(activePointer)
                 if (index < 0 || pressedKey == null) return true
-                val dx = event.getX(index) - startX
-                val dy = event.getY(index) - startY
+                val dx = rawX(event, index) - startRawX
+                val dy = rawY(event, index) - startRawY
                 if (pressedKey == "SPACE" && (abs(dx) > dp(12) || abs(dy) > dp(12))) {
                     removeCallbacks(spaceHold)
                 }
@@ -608,8 +685,9 @@ class AinuKeyboardService : InputMethodService() {
             MotionEvent.ACTION_UP -> {
                 val label = pressedKey
                 val wasLongPress = spaceLongPressed
-                val direction = flickDirection(event.x - startX, event.y - startY)
-                val correctPointer = event.getPointerId(event.actionIndex) == activePointer
+                val index = event.actionIndex
+                val direction = flickDirection(rawX(event, index) - startRawX, rawY(event, index) - startRawY)
+                val correctPointer = event.getPointerId(index) == activePointer
                 clearGesture()
                 if (label != null && correctPointer && !wasLongPress) {
                     handleKey(label, direction)
