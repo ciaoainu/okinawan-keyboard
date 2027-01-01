@@ -17,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.MotionEvent
 import android.view.KeyEvent
+import android.graphics.Path
 import android.os.Build
 import android.view.inputmethod.EditorInfo
 import kotlin.math.abs
@@ -24,13 +25,18 @@ import kotlin.math.abs
 class AinuKeyboardService : InputMethodService() {
 
     private var latinMode = false
+    private var katakanaMode = false
     private var latinShift = false
     private var capsLock = false
     private var lastShiftTapTime = 0L
-    private var numberMode = false
+    private var symbolPanel = false
     private var emojiMode = false
-    private var returnToLatin = false
     private val undoHistory = mutableListOf<Pair<String, String>>()
+    private data class CursorSignature(val leftHash: Int, val leftLength: Int,
+        val rightHash: Int, val rightLength: Int)
+    private data class RedoEdit(val previous: String, val replacement: String,
+        val signature: CursorSignature?)
+    private val redoHistory = mutableListOf<RedoEdit>()
     private var activeKeyboard: KeyboardView? = null
     private var keyboardVisible = false
     private val clipboardSuggestionLifetime = 120_000L
@@ -38,8 +44,9 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        if (!restarting) symbolPanel = false
         // Never undo text entered into a different input field.
-        undoHistory.clear()
+        clearEditHistory()
         if (keyboardVisible) activeKeyboard?.startClipboardUpdates()
     }
 
@@ -50,6 +57,7 @@ class AinuKeyboardService : InputMethodService() {
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        symbolPanel = false
         keyboardVisible = false
         activeKeyboard?.stopClipboardUpdates()
         super.onFinishInputView(finishingInput)
@@ -62,6 +70,7 @@ class AinuKeyboardService : InputMethodService() {
     }
 
     override fun onWindowHidden() {
+        symbolPanel = false
         keyboardVisible = false
         activeKeyboard?.stopClipboardUpdates()
         super.onWindowHidden()
@@ -81,8 +90,8 @@ class AinuKeyboardService : InputMethodService() {
         (value * resources.displayMetrics.density).toInt()
 
     // Keep an equal, permanent clearance above and below the key grid.
-    // The top clearance hosts a transient clipboard suggestion; both clearances
-    // allow edge-row flick previews without resizing or moving the keyboard.
+    // Both clearances host editing shortcuts, and temporarily yield to centered
+    // edge-row flick previews without resizing or moving the keyboard.
     private fun keyAreaHeight(): Int = dp(if (emojiMode) 300 else 250)
     private fun edgeClearance(): Int = dp(48)
     private fun keyboardHeight(): Int = keyAreaHeight() + 2 * edgeClearance()
@@ -150,6 +159,70 @@ class AinuKeyboardService : InputMethodService() {
         return true
     }
 
+    // The permanent paste button is independent of the two-minute suggestion.
+    // Clipboard content is never copied into a separate keyboard-owned history.
+    private fun pasteCurrentClipboard() {
+        val ic = currentInputConnection ?: return
+        val manager = clipboardManager()
+        if (manager != null && !hideClipboardPreview()) {
+            val clip = runCatching {
+                val description = manager.primaryClipDescription
+                if (description == null || isSensitiveClip(description)) null
+                else manager.primaryClip
+            }.getOrNull()
+            if (clip != null && clip.itemCount == 1 && !isSensitiveClip(clip.description)) {
+                val item = clip.getItemAt(0)
+                val text = item.text?.toString()
+                if (text != null && item.htmlText == null && item.uri == null && item.intent == null) {
+                    val selected = ic.getSelectedText(0)?.toString().orEmpty()
+                    if (ic.commitText(text, 1)) {
+                        rememberEdit(selected, text)
+                        if (Build.VERSION.SDK_INT >= 26 && clip.description.timestamp > 0L) {
+                            dismissedClipboardTimestamp = clip.description.timestamp
+                        }
+                    }
+                    return
+                }
+            }
+        }
+        // Rich content, inaccessible clips and private editors are handled by the editor.
+        // Do not read sensitive clipboard content or store it for undo.
+        val timestamp = if (Build.VERSION.SDK_INT >= 26) runCatching {
+            manager?.primaryClipDescription?.timestamp
+        }.getOrNull() else null
+        if (ic.performContextMenuAction(android.R.id.paste)) {
+            clearEditHistory()
+            if (timestamp != null && timestamp > 0L) dismissedClipboardTimestamp = timestamp
+        }
+    }
+
+    private fun moveCursor(keyCode: Int) {
+        clearEditHistory()
+        sendDownUpKeyEvents(keyCode)
+    }
+
+    private fun showKeyboardPicker() {
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.showInputMethodPicker()
+    }
+
+    private fun handleToolbarAction(label: String) {
+        if (label == "TOOL_PICKER") {
+            showKeyboardPicker()
+            return
+        }
+        val ic = currentInputConnection ?: return
+        when (label) {
+            "TOOL_CUT" -> {
+                if (ic.performContextMenuAction(android.R.id.cut)) clearEditHistory()
+            }
+            "TOOL_COPY" -> ic.performContextMenuAction(android.R.id.copy)
+            "TOOL_ALL" -> ic.performContextMenuAction(android.R.id.selectAll)
+            "TOOL_PASTE" -> pasteCurrentClipboard()
+            "TOOL_REDO" -> redo()
+        }
+    }
+
     private inner class KeyboardView : View(this@AinuKeyboardService) {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val uchinaaTypeface = runCatching {
@@ -161,6 +234,7 @@ class AinuKeyboardService : InputMethodService() {
         private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val toolbarPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
         private val clipboardBounds = RectF()
+        private val toolbarBounds = mutableMapOf<String, RectF>()
         private var clipboardTextPreview: String? = null
         private var clipboardTimestamp: Long? = null
         private var pressedClipboardTimestamp: Long? = null
@@ -249,6 +323,16 @@ class AinuKeyboardService : InputMethodService() {
         private var previewAnchorX = 0f
         private var previewAnchorY = 0f
         private var spaceLongPressed = false
+        private var periodLongPressed = false
+
+        private val periodHold = Runnable {
+            if (pressedKey == "." && latinMode && !emojiMode && !symbolPanel) {
+                periodLongPressed = true
+                symbolPanel = true
+                previewChoices = null
+                invalidate()
+            }
+        }
 
         private val spaceHold = Runnable {
             if (pressedKey == "SPACE" && !spaceLongPressed) {
@@ -280,11 +364,11 @@ class AinuKeyboardService : InputMethodService() {
         )
 
         
-        private val numberRows = listOf(
+        private val symbolRows = listOf(
             listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
             listOf("@", "~", "¥", "_", "=", "-", "+", "(", ")", "/"),
             listOf("☺︎記", "*", "\"", "'", ":", ";", "!", "?", "⌫"),
-            listOf("MODE", ",", "SPACE", ".", "↵")
+            listOf("CLOSE_SYMBOLS", ",", "SPACE", ".", "↵")
         )
 
         private val emojiRows = listOf(
@@ -303,7 +387,7 @@ class AinuKeyboardService : InputMethodService() {
         private fun rows(): List<List<String>> {
             return when {
                 emojiMode -> emojiRows + emojiBottomRow
-                numberMode -> numberRows
+                symbolPanel -> symbolRows
                 latinMode -> latinRows
                 else -> kanaRows
             }
@@ -329,30 +413,34 @@ class AinuKeyboardService : InputMethodService() {
             canvas: Canvas,
             rect: RectF
         ) {
-            val chars = listOf("あ", "A", "1")
+            val chars = listOf("あ", "ア", "A")
             val activeChar = when {
-                numberMode -> "1"
                 latinMode -> "A"
+                katakanaMode -> "ア"
                 else -> "あ"
             }
 
             val sizes = chars.map { char ->
-                if (char == "あ") dp(17).toFloat() else dp(19).toFloat()
+                if (char == "A") dp(16).toFloat() else dp(14).toFloat()
             }
 
             paint.textAlign = Paint.Align.CENTER
             paint.isFakeBoldText = false
 
-            val widths = chars.indices.map { i ->
+            val naturalWidths = chars.indices.map { i ->
                 paint.textSize = sizes[i]
+                paint.isFakeBoldText = chars[i] == activeChar
                 paint.measureText(chars[i])
             }
+            val scale = minOf(1f,
+                (rect.width() - dp(4)).coerceAtLeast(1f) / naturalWidths.sum().coerceAtLeast(1f))
+            val widths = naturalWidths.map { it * scale }
 
             var x = rect.centerX() - widths.sum() / 2f
 
             for (i in chars.indices) {
                 val char = chars[i]
-                paint.textSize = sizes[i]
+                paint.textSize = sizes[i] * scale
                 paint.isFakeBoldText = char == activeChar
 
                 val metrics = paint.fontMetrics
@@ -376,7 +464,7 @@ class AinuKeyboardService : InputMethodService() {
             canvas.drawColor(Color.rgb(224, 229, 237))
 
             val currentRows = rows()
-            val latin = latinMode || numberMode
+            val latin = latinMode || symbolPanel
             val topPadding = gridTop()
             val rowH = gridHeight() / currentRows.size
 
@@ -403,7 +491,7 @@ class AinuKeyboardService : InputMethodService() {
                         }
                         3 -> row.map {
                             when (it) {
-                                "MODE", "↵" -> 1.2f
+                                "MODE", "CLOSE_SYMBOLS", "↵" -> 1.2f
                                 "," , "." -> 0.8f
                                 "SPACE" -> 4.5f
                                 else -> 1f
@@ -416,13 +504,13 @@ class AinuKeyboardService : InputMethodService() {
                 }
 
                 val totalWeight = weights.sum()
-                val unitW = if (!emojiMode && latinMode && r == 1) {
+                val unitW = if (!emojiMode && latinMode && !symbolPanel && r == 1) {
                     width.toFloat() / 10f
                 } else {
                     width.toFloat() / totalWeight
                 }
                 val rowWidth = width.toFloat()
-                val offsetX = if (!emojiMode && latinMode && r == 1) {
+                val offsetX = if (!emojiMode && latinMode && !symbolPanel && r == 1) {
                     (rowWidth - rowWidth * totalWeight / 10f) / 2f
                 } else {
                     0f
@@ -446,13 +534,20 @@ class AinuKeyboardService : InputMethodService() {
                         "SPACE" -> if (emojiMode || latin) "" else "␣"
                         "DIACRITICS" -> "゛゜"
                         "PUNCTUATION" -> "、"
-                        "RETURN" -> if (returnToLatin) "ABC" else "あいう"
-                        "MODE" -> "あA1"
+                        "RETURN" -> when {
+                            symbolPanel -> "123"
+                            latinMode -> "ABC"
+                            katakanaMode -> "アイウ"
+                            else -> "あいう"
+                        }
+                        "MODE" -> "あアA"
+                        "CLOSE_SYMBOLS" -> "ABC"
                         "⇧" -> if (capsLock || latinShift) "⇪" else "⇧"
-                        else -> if (latinMode && label.length == 1 && label[0].isLetter()) {
-                            if (latinShift || capsLock) label.uppercase() else label.lowercase()
-                        } else {
-                            label
+                        else -> when {
+                            !latin && !emojiMode && katakanaMode && label in kanaMap -> toKatakana(label)
+                            !emojiMode && latinMode && !symbolPanel && label.length == 1 && label[0].isLetter() ->
+                                if (latinShift || capsLock) label.uppercase() else label.lowercase()
+                            else -> label
                         }
                     }
 
@@ -461,15 +556,15 @@ class AinuKeyboardService : InputMethodService() {
                             "RETURN", "⌫"
                         ) -> Color.rgb(204, 222, 241)
 
-                        numberMode && label in listOf(
-                            "☺︎記", "⌫", "MODE", ",", ".", "↵"
+                        symbolPanel && label in listOf(
+                            "☺︎記", "⌫", "CLOSE_SYMBOLS", ",", ".", "↵"
                         ) -> Color.rgb(204, 222, 241)
 
-                        latinMode && label in listOf(
+                        latinMode && !symbolPanel && label in listOf(
                             "⇧", "⌫", "MODE", ",", ".", "↵"
                         ) -> Color.rgb(204, 222, 241)
 
-                        !latinMode && !numberMode && !emojiMode && label in listOf(
+                        !latinMode && !symbolPanel && !emojiMode && label in listOf(
                             "SPACE", "↵", "▸", "⌫", "UNDO",
                             "◂", "☺︎記", "MODE"
                         ) -> Color.rgb(204, 222, 241)
@@ -491,6 +586,7 @@ class AinuKeyboardService : InputMethodService() {
                         paint.textSize = when {
                             displayLabel == "␣" -> dp(22).toFloat()
                             label == "SPACE" -> dp(13).toFloat()
+                            label == "CLOSE_SYMBOLS" -> dp(15).toFloat()
                             label == "UNDO" -> dp(26).toFloat()
                             label == "☺︎記" -> dp(21).toFloat()
                             label == "DIACRITICS" -> dp(20).toFloat()
@@ -512,6 +608,10 @@ class AinuKeyboardService : InputMethodService() {
                             canvas.drawText(displayLabel, rect.centerX(), textY - dp(7), paint)
                             paint.textSize = dp(10).toFloat()
                             canvas.drawText("↓ちょん", rect.centerX(), textY + dp(11), paint)
+                        } else if (label == "." && latinMode && !symbolPanel && !emojiMode) {
+                            canvas.drawText(".", rect.centerX(), textY - dp(7), paint)
+                            paint.textSize = dp(9).toFloat()
+                            canvas.drawText("123#", rect.centerX(), textY + dp(11), paint)
                         } else {
                             canvas.drawText(
                                 displayLabel,
@@ -525,40 +625,85 @@ class AinuKeyboardService : InputMethodService() {
                     x += cellW
                 }
             }
-            drawClipboardToolbar(canvas)
+            drawToolbars(canvas)
             drawFlickPreview(canvas)
         }
 
-        private fun drawClipboardToolbar(canvas: Canvas) {
+        private fun drawToolbars(canvas: Canvas) {
+            toolbarBounds.clear()
             clipboardBounds.setEmpty()
-            val availableHeight = gridTop()
-            if (availableHeight <= 0f) return
+
+            val top = gridTop()
+            val bottom = gridBottom()
+            val previewRadius = if (previewChoices != null) 1.5f * previewCellSize() else 0f
+            val hideTop = previewChoices != null && previewAnchorY - previewRadius < top
+            val hideBottom = previewChoices != null && previewAnchorY + previewRadius > bottom
+
+            // Upper editing shortcuts stay at fixed positions regardless of clipboard state.
+            if (!hideTop && top > dp(12)) {
+                val cy = top / 2f
+                val side = minOf(dp(44).toFloat(), top - dp(6), width / 7f)
+                val gap = minOf(dp(5).toFloat(), width / 50f)
+                val pad = minOf(dp(7).toFloat(), width / 40f)
+                val left = pad + side / 2f
+                val right = width - pad - side / 2f
+                drawToolbarButton(canvas, "TOOL_CUT", left, cy, side)
+                drawToolbarButton(canvas, "TOOL_COPY", left + side + gap, cy, side)
+                drawToolbarButton(canvas, "TOOL_ALL", right - side - gap, cy, side)
+                drawToolbarButton(canvas, "TOOL_PASTE", right, cy, side)
+                val centerLeft = pad + 2f * side + 2f * gap
+                val centerRight = width - centerLeft
+                drawClipboardSuggestion(canvas, centerLeft, centerRight, cy, side)
+            }
+
+            // Two compact shortcuts, centered within the lower clearance.
+            if (!hideBottom && height - bottom > dp(12)) {
+                val cy = (bottom + height) / 2f
+                val side = minOf(dp(44).toFloat(), height - bottom - dp(6), width / 4f)
+                val gap = minOf(dp(16).toFloat(), width / 10f)
+                val center = width / 2f
+                drawToolbarButton(canvas, "TOOL_REDO", center - (side + gap) / 2f, cy, side)
+                drawToolbarButton(canvas, "TOOL_PICKER", center + (side + gap) / 2f, cy, side)
+            }
+        }
+
+        private fun drawToolbarButton(canvas: Canvas, id: String, cx: Float, cy: Float, side: Float) {
+            if (side <= 0f) return
+            val rect = RectF(cx - side / 2f, cy - side / 2f, cx + side / 2f, cy + side / 2f)
+            toolbarBounds[id] = rect
+            val pressed = pressedKey == id
+            val background = if (pressed) Color.rgb(204, 222, 241) else Color.rgb(239, 242, 247)
+            val ink = if (id == "TOOL_REDO" && redoHistory.isEmpty()) Color.rgb(145, 153, 165)
+                else Color.rgb(35, 43, 55)
+            toolbarPaint.style = Paint.Style.FILL
+            toolbarPaint.color = background
+            canvas.drawRoundRect(rect, dp(9).toFloat(), dp(9).toFloat(), toolbarPaint)
+            drawToolbarIcon(canvas, id, cx, cy, minOf(dp(23).toFloat(), side * 0.72f),
+                ink, background)
+        }
+
+        private fun drawClipboardSuggestion(
+            canvas: Canvas, left: Float, right: Float, cy: Float, side: Float
+        ) {
             val value = clipboardTextPreview ?: return
-            // Clear the suggestion visually when a top-row preview overlaps the
-            // upper clearance. The lower clearance remains completely unobstructed.
-            if (previewChoices != null &&
-                previewAnchorY - 1.5f * previewCellSize() < availableHeight
-            ) return
+            val maxChipWidth = right - left
+            val iconSide = minOf(dp(18).toFloat(), side * 0.48f)
+            val padding = minOf(dp(8).toFloat(), maxChipWidth / 8f)
+            if (maxChipWidth <= iconSide + 3f * padding + dp(12)) return
 
             toolbarPaint.style = Paint.Style.FILL
             toolbarPaint.typeface = uchinaaTypeface
-            toolbarPaint.textSize = dp(16).toFloat()
+            toolbarPaint.textSize = minOf(dp(15).toFloat(), side * 0.40f)
             toolbarPaint.textAlign = Paint.Align.LEFT
-            val iconSide = dp(22).toFloat()
-            val padding = dp(12).toFloat()
-            val maxChipWidth = (width - 2 * dp(12)).coerceAtLeast(1).toFloat()
-            val minChipWidth = minOf(dp(104).toFloat(), maxChipWidth)
+            val minChipWidth = minOf(dp(90).toFloat(), maxChipWidth)
             val chipWidth = (toolbarPaint.measureText(value) + iconSide + 3f * padding)
                 .coerceIn(minChipWidth, maxChipWidth)
-            val chipHeight = minOf(dp(44).toFloat(), availableHeight - dp(6)).coerceAtLeast(1f)
-            val cy = availableHeight / 2f
-            clipboardBounds.set(
-                width / 2f - chipWidth / 2f, cy - chipHeight / 2f,
-                width / 2f + chipWidth / 2f, cy + chipHeight / 2f
-            )
-            val active = pressedKey == "PASTE"
-            toolbarPaint.color = if (active) Color.rgb(204, 222, 241) else Color.WHITE
-            canvas.drawRoundRect(clipboardBounds, dp(13).toFloat(), dp(13).toFloat(), toolbarPaint)
+            val chipHeight = minOf(dp(40).toFloat(), side).coerceAtLeast(1f)
+            val cx = (left + right) / 2f
+            clipboardBounds.set(cx - chipWidth / 2f, cy - chipHeight / 2f,
+                cx + chipWidth / 2f, cy + chipHeight / 2f)
+            toolbarPaint.color = if (pressedKey == "PASTE") Color.rgb(204, 222, 241) else Color.WHITE
+            canvas.drawRoundRect(clipboardBounds, dp(12).toFloat(), dp(12).toFloat(), toolbarPaint)
             val ink = Color.rgb(35, 43, 55)
             val iconX = clipboardBounds.left + padding + iconSide / 2f
             drawClipboardIcon(canvas, iconX, cy, iconSide, ink)
@@ -570,6 +715,71 @@ class AinuKeyboardService : InputMethodService() {
             toolbarPaint.textAlign = Paint.Align.LEFT
             val baseline = cy - (toolbarPaint.ascent() + toolbarPaint.descent()) / 2f
             canvas.drawText(shown, textX, baseline, toolbarPaint)
+        }
+
+        private fun drawToolbarIcon(
+            canvas: Canvas, id: String, cx: Float, cy: Float, size: Float, ink: Int, background: Int
+        ) {
+            if (id == "TOOL_PASTE") {
+                drawClipboardIcon(canvas, cx, cy, size, ink)
+                return
+            }
+            canvas.save()
+            canvas.translate(cx, cy)
+            canvas.scale(size / 24f, size / 24f)
+            toolbarPaint.color = ink
+            toolbarPaint.style = Paint.Style.STROKE
+            toolbarPaint.strokeWidth = 1.8f
+            toolbarPaint.strokeCap = Paint.Cap.ROUND
+            toolbarPaint.strokeJoin = Paint.Join.ROUND
+
+            fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+                canvas.drawLine(x1, y1, x2, y2, toolbarPaint)
+            }
+            when (id) {
+                "TOOL_CUT" -> {
+                    canvas.drawCircle(-5.4f, 5.7f, 3.2f, toolbarPaint)
+                    canvas.drawCircle(5.4f, 5.7f, 3.2f, toolbarPaint)
+                    line(-3.2f, 3.2f, 7.8f, -8.7f)
+                    line(3.2f, 3.2f, -7.8f, -8.7f)
+                }
+                "TOOL_COPY" -> {
+                    canvas.drawRoundRect(RectF(-8f, -9f, 4f, 5f), 1.5f, 1.5f, toolbarPaint)
+                    val front = RectF(-3f, -4f, 9f, 10f)
+                    toolbarPaint.style = Paint.Style.FILL
+                    toolbarPaint.color = background
+                    canvas.drawRoundRect(front, 1.5f, 1.5f, toolbarPaint)
+                    toolbarPaint.style = Paint.Style.STROKE
+                    toolbarPaint.color = ink
+                    canvas.drawRoundRect(front, 1.5f, 1.5f, toolbarPaint)
+                }
+                "TOOL_ALL" -> {
+                    // Four selection corners surrounding lines of text.
+                    line(-9f, -5f, -9f, -9f); line(-9f, -9f, -5f, -9f)
+                    line(5f, -9f, 9f, -9f); line(9f, -9f, 9f, -5f)
+                    line(-9f, 5f, -9f, 9f); line(-9f, 9f, -5f, 9f)
+                    line(5f, 9f, 9f, 9f); line(9f, 9f, 9f, 5f)
+                    line(-4f, -3.5f, 4f, -3.5f)
+                    line(-4f, 0f, 4f, 0f)
+                    line(-4f, 3.5f, 2f, 3.5f)
+                }
+                "TOOL_REDO" -> {
+                    val path = Path().apply {
+                        moveTo(-8f, 6f)
+                        cubicTo(-8f, -5f, 0f, -7f, 8f, -3f)
+                    }
+                    canvas.drawPath(path, toolbarPaint)
+                    line(8f, -3f, 3f, -8f)
+                    line(8f, -3f, 3f, 2f)
+                }
+                "TOOL_PICKER" -> {
+                    canvas.drawCircle(0f, 0f, 9f, toolbarPaint)
+                    canvas.drawOval(RectF(-4f, -9f, 4f, 9f), toolbarPaint)
+                    line(-9f, 0f, 9f, 0f)
+                }
+            }
+            canvas.restore()
+            toolbarPaint.style = Paint.Style.FILL
         }
 
         private fun drawClipboardIcon(canvas: Canvas, cx: Float, cy: Float, size: Float, color: Int) {
@@ -675,6 +885,8 @@ class AinuKeyboardService : InputMethodService() {
 
         private fun clearGesture() {
             removeCallbacks(spaceHold)
+            removeCallbacks(periodHold)
+            periodLongPressed = false
             pressedClipboardTimestamp = null
             activePointer = -1
             pressedKey = null
@@ -692,7 +904,7 @@ class AinuKeyboardService : InputMethodService() {
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val currentRows = rows()
-        val latin = latinMode || numberMode
+        val latin = latinMode || symbolPanel
         val topPadding = gridTop()
         val cellH = gridHeight() / currentRows.size
 
@@ -718,7 +930,7 @@ class AinuKeyboardService : InputMethodService() {
                     }
                     3 -> row.map {
                         when (it) {
-                            "MODE", "↵" -> 1.2f
+                            "MODE", "CLOSE_SYMBOLS", "↵" -> 1.2f
                             ",", "." -> 0.8f
                             "SPACE" -> 4.5f
                             else -> 1f
@@ -733,13 +945,13 @@ class AinuKeyboardService : InputMethodService() {
             val row = currentRows[rowIndex]
             val weights = keyWeights(rowIndex)
 
-            val unitW = if (!emojiMode && latinMode && rowIndex == 1) {
+            val unitW = if (!emojiMode && latinMode && !symbolPanel && rowIndex == 1) {
                 width.toFloat() / 10f
             } else {
                 width.toFloat() / weights.sum()
             }
 
-            val offsetX = if (!emojiMode && latinMode && rowIndex == 1) {
+            val offsetX = if (!emojiMode && latinMode && !symbolPanel && rowIndex == 1) {
                 width.toFloat() / 20f
             } else {
                 0f
@@ -763,19 +975,28 @@ class AinuKeyboardService : InputMethodService() {
                 clearGesture()
                 startX = event.x
                 startY = event.y
-                if (startY < topPadding) {
+                if (startY < topPadding || startY >= gridBottom()) {
+                    // Only a gesture that BEGINS on a toolbar can activate it.
+                    // A key flick finishing in either strip never triggers a shortcut.
                     val stamp = clipboardTimestamp
-                    if (stamp != null && clipboardBounds.contains(startX, startY)) {
+                    if (startY < topPadding && stamp != null &&
+                        clipboardBounds.contains(startX, startY)
+                    ) {
                         activePointer = event.getPointerId(0)
                         pressedKey = "PASTE"
                         pressedClipboardTimestamp = stamp
-                        invalidate()
+                    } else {
+                        val hit = toolbarBounds.entries.firstOrNull {
+                            it.value.contains(startX, startY)
+                        }
+                        if (hit != null) {
+                            activePointer = event.getPointerId(0)
+                            pressedKey = hit.key
+                        }
                     }
+                    invalidate()
                     return true
                 }
-                // The lower clearance contains no controls. A flick may finish there,
-                // but a new tap there must never type a character.
-                if (startY >= gridBottom()) return true
                 if (cellH <= 0f) return true
                 activePointer = event.getPointerId(0)
 
@@ -792,6 +1013,8 @@ class AinuKeyboardService : InputMethodService() {
                 }
                 if (label == "SPACE") {
                     postDelayed(spaceHold, 350L)
+                } else if (label == "." && latinMode && !symbolPanel && !emojiMode) {
+                    postDelayed(periodHold, 350L)
                 }
                 invalidate()
                 return true
@@ -802,8 +1025,9 @@ class AinuKeyboardService : InputMethodService() {
                 if (index < 0 || pressedKey == null) return true
                 val dx = event.getX(index) - startX
                 val dy = event.getY(index) - startY
-                if (pressedKey == "SPACE" && (abs(dx) > dp(12) || abs(dy) > dp(12))) {
-                    removeCallbacks(spaceHold)
+                if (abs(dx) > dp(12) || abs(dy) > dp(12)) {
+                    if (pressedKey == "SPACE") removeCallbacks(spaceHold)
+                    if (pressedKey == ".") removeCallbacks(periodHold)
                 }
                 val direction = flickDirection(dx, dy)
                 if (direction != previewDirection) {
@@ -815,19 +1039,28 @@ class AinuKeyboardService : InputMethodService() {
 
             MotionEvent.ACTION_UP -> {
                 val label = pressedKey
-                val wasLongPress = spaceLongPressed
+                val wasLongPress = spaceLongPressed || periodLongPressed
                 val direction = flickDirection(event.x - startX, event.y - startY)
                 val correctPointer = event.getPointerId(event.actionIndex) == activePointer
                 val pasteStamp = pressedClipboardTimestamp
                 val validPasteTap = label == "PASTE" && pasteStamp != null &&
                     pasteStamp == clipboardTimestamp && clipboardBounds.contains(event.x, event.y)
+                val validToolbarTap = label != null &&
+                    toolbarBounds[label]?.contains(event.x, event.y) == true
                 clearGesture()
                 if (label != null && correctPointer && !wasLongPress) {
-                    if (label == "PASTE") {
-                        if (validPasteTap && pasteStamp != null) pasteClipboard(pasteStamp)
-                        refreshClipboard()
-                    } else {
-                        handleKey(label, direction)
+                    when {
+                        label == "PASTE" -> {
+                            if (validPasteTap && pasteStamp != null) pasteClipboard(pasteStamp)
+                            refreshClipboard()
+                        }
+                        label.startsWith("TOOL_") -> {
+                            if (validToolbarTap) {
+                                handleToolbarAction(label)
+                                if (label == "TOOL_PASTE") refreshClipboard()
+                            }
+                        }
+                        else -> handleKey(label, direction)
                     }
                 }
                 invalidate()
@@ -873,10 +1106,29 @@ class AinuKeyboardService : InputMethodService() {
 
     private val punctuationChoices = listOf("、", "。", "?", "!", "・")
 
+    // Unicode-equivalent katakana, including U+1B001 → U+1B121 (archaic YE).
+    // Only kana bases are shifted. Chon U+0313, combining voicing marks,
+    // prolonged-vowel marks, punctuation, and other characters are unchanged.
+    private fun toKatakana(text: String): String = buildString {
+        var i = 0
+        while (i < text.length) {
+            val cp = Character.codePointAt(text, i)
+            val converted = when (cp) {
+                in 0x3041..0x3096, in 0x309D..0x309E -> cp + 0x60
+                0x1B001 -> 0x1B121
+                else -> cp
+            }
+            appendCodePoint(converted)
+            i += Character.charCount(cp)
+        }
+    }
+
     private fun choicesForKey(label: String): List<String?>? = when (label) {
         "DIACRITICS" -> listOf("", "゛", "小", "゜", "◌\u0313")
         "PUNCTUATION" -> punctuationChoices
-        else -> kanaMap[label]
+        else -> kanaMap[label]?.let { choices ->
+            if (katakanaMode) choices.map { toKatakana(it) } else choices
+        }
     }
 
     private fun insertText(text: String) {
@@ -887,7 +1139,23 @@ class AinuKeyboardService : InputMethodService() {
         }
     }
 
+    private fun clearEditHistory() {
+        undoHistory.clear()
+        redoHistory.clear()
+    }
+
+    private fun cursorSignature(): CursorSignature? {
+        val ic = currentInputConnection ?: return null
+        // Store fingerprints, not extra surrounding text, to guard redo after a
+        // manual cursor move or an edit made outside this keyboard.
+        val before = ic.getTextBeforeCursor(48, 0)?.toString() ?: return null
+        val after = ic.getTextAfterCursor(48, 0)?.toString() ?: return null
+        return CursorSignature(before.hashCode(), before.length, after.hashCode(), after.length)
+    }
+
     private fun rememberEdit(previous: String, replacement: String) {
+        redoHistory.clear()
+        if (previous == replacement) return
         undoHistory.add(previous to replacement)
         if (undoHistory.size > 100) undoHistory.removeAt(0)
     }
@@ -950,7 +1218,7 @@ class AinuKeyboardService : InputMethodService() {
         val (deleted, inserted) = undoHistory.last()
         if (inserted.isNotEmpty() &&
             ic.getTextBeforeCursor(inserted.length, 0)?.toString() != inserted) {
-            undoHistory.clear()
+            clearEditHistory()
             return
         }
         ic.beginBatchEdit()
@@ -964,12 +1232,39 @@ class AinuKeyboardService : InputMethodService() {
         } finally {
             ic.endBatchEdit()
         }
+        redoHistory.add(RedoEdit(deleted, inserted, cursorSignature()))
     }
 
+    private fun redo() {
+        val ic = currentInputConnection ?: return
+        if (redoHistory.isEmpty() || !ic.getSelectedText(0).isNullOrEmpty()) return
+        val entry = redoHistory.last()
+        if ((entry.signature != null && cursorSignature() != entry.signature) ||
+            (entry.signature == null && entry.previous.isEmpty()) ||
+            (entry.previous.isNotEmpty() &&
+                ic.getTextBeforeCursor(entry.previous.length, 0)?.toString() != entry.previous)
+        ) {
+            clearEditHistory()
+            return
+        }
+        ic.beginBatchEdit()
+        try {
+            if (entry.previous.isNotEmpty() &&
+                !ic.deleteSurroundingText(entry.previous.length, 0)) return
+            if (entry.replacement.isNotEmpty() && !ic.commitText(entry.replacement, 1)) {
+                if (entry.previous.isNotEmpty()) ic.commitText(entry.previous, 1)
+                return
+            }
+            redoHistory.removeAt(redoHistory.lastIndex)
+            undoHistory.add(entry.previous to entry.replacement)
+            if (undoHistory.size > 100) undoHistory.removeAt(0)
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
 
     private fun handleKey(label: String, direction: String) {
         if (label == "☺︎記" && !emojiMode) {
-            returnToLatin = latinMode || numberMode
             emojiMode = true
             setInputView(onCreateInputView())
             return
@@ -979,8 +1274,6 @@ class AinuKeyboardService : InputMethodService() {
             when (label) {
                 "RETURN" -> {
                     emojiMode = false
-                    latinMode = returnToLatin
-                    numberMode = false
                     setInputView(onCreateInputView())
                 }
                 "SPACE" -> insertText(" ")
@@ -993,24 +1286,28 @@ class AinuKeyboardService : InputMethodService() {
 
         when (label) {
             "MODE" -> {
+                // Three persistent script modes: あ → ア → A → あ.
+                symbolPanel = false
                 when {
-                    !latinMode && !numberMode -> {
+                    latinMode -> {
+                        latinMode = false
+                        katakanaMode = false
+                    }
+                    katakanaMode -> {
+                        katakanaMode = false
                         latinMode = true
-                        numberMode = false
                     }
-                    latinMode && !numberMode -> {
-                        latinMode = false
-                        numberMode = true
-                    }
-                    else -> {
-                        latinMode = false
-                        numberMode = false
-                    }
+                    else -> katakanaMode = true
                 }
                 setInputView(onCreateInputView())
             }
 
-            "SPACE" -> insertText(if (!latinMode && !numberMode) "\u2002" else " ")
+            "CLOSE_SYMBOLS" -> {
+                symbolPanel = false
+                activeKeyboard?.invalidate()
+            }
+
+            "SPACE" -> insertText(if (!latinMode && !symbolPanel) "\u2002" else " ")
 
             "," -> insertText(",")
 
@@ -1051,21 +1348,15 @@ class AinuKeyboardService : InputMethodService() {
             }
 
             "↵" -> {
-                undoHistory.clear()
+                clearEditHistory()
                 sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
             }
 
             "⌫" -> deletePreviousCharacter()
 
-            "◂" -> {
-                undoHistory.clear()
-                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
-            }
+            "◂" -> moveCursor(KeyEvent.KEYCODE_DPAD_LEFT)
 
-            "▸" -> {
-                undoHistory.clear()
-                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT)
-            }
+            "▸" -> moveCursor(KeyEvent.KEYCODE_DPAD_RIGHT)
 
             "UNDO" -> undo()
 
@@ -1082,7 +1373,9 @@ class AinuKeyboardService : InputMethodService() {
             }
 
             else -> {
-                if (latinMode) {
+                if (symbolPanel) {
+                    insertText(label)
+                } else if (latinMode) {
                     if (label.length == 1 && label[0].isLetter()) {
                         val output = if (latinShift || capsLock) {
                             label.uppercase()
@@ -1102,7 +1395,7 @@ class AinuKeyboardService : InputMethodService() {
                     val index = flickIndex(direction)
                     val output = chars.getOrElse(index) { chars[0] }
 
-                    insertText(output)
+                    insertText(if (katakanaMode) toKatakana(output) else output)
                 }
             }
         }
@@ -1123,16 +1416,22 @@ class AinuKeyboardService : InputMethodService() {
             "chon" -> chonKana
             else -> return null
         }
-        val previous = mapping.keys.sortedByDescending { it.length }
+        val bothScripts = mapping + mapping.entries.associate {
+            toKatakana(it.key) to toKatakana(it.value)
+        }
+        val previous = bothScripts.keys.sortedByDescending { it.length }
             .firstOrNull { before.endsWith(it) } ?: return null
-        val replacement = mapping[previous] ?: return null
+        val replacement = bothScripts[previous] ?: return null
         return previous to replacement
     }
 
     private fun cycleEdit(before: String): Pair<String, String>? {
-        val candidates = diacriticCycles.flatten().distinct().sortedByDescending { it.length }
+        val bothScripts = diacriticCycles + diacriticCycles.map { cycle ->
+            cycle.map { toKatakana(it) }
+        }
+        val candidates = bothScripts.flatten().distinct().sortedByDescending { it.length }
         val previous = candidates.firstOrNull { before.endsWith(it) } ?: return null
-        val cycle = diacriticCycles.firstOrNull { previous in it } ?: return null
+        val cycle = bothScripts.firstOrNull { previous in it } ?: return null
         val index = cycle.indexOf(previous)
         return previous to cycle[(index + 1) % cycle.size]
     }
