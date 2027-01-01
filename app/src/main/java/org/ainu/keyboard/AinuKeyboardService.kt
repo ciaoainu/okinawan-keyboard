@@ -9,6 +9,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.MotionEvent
 import android.view.KeyEvent
+import android.os.Build
+import android.view.inputmethod.EditorInfo
 import kotlin.math.abs
 
 class AinuKeyboardService : InputMethodService() {
@@ -21,6 +23,12 @@ class AinuKeyboardService : InputMethodService() {
     private var emojiMode = false
     private var returnToLatin = false
     private val undoHistory = mutableListOf<Pair<String, String>>()
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        // Never undo text entered into a different input field.
+        undoHistory.clear()
+    }
 
     override fun onCreateInputView(): View {
         return KeyboardView().apply {
@@ -42,10 +50,10 @@ class AinuKeyboardService : InputMethodService() {
         private var startCol = 0
 
         private val kanaRows = listOf(
-            listOf("UNDO", "ア", "カ", "サ", "⌫"),
-            listOf("◂", "タ", "ナ", "ハ", "▸"),
-            listOf("☺︎記", "マ", "ヤ", "ラ", "SPACE"),
-            listOf("MODE", "DIACRITICS", "ワ", "PUNCTUATION", "↵")
+            listOf("UNDO", "あ", "か", "さ", "⌫"),
+            listOf("◂", "た", "な", "は", "▸"),
+            listOf("☺︎記", "ま", "や", "ら", "SPACE"),
+            listOf("MODE", "DIACRITICS", "わ", "PUNCTUATION", "↵")
         )
 
         private val latinRows = listOf(
@@ -96,15 +104,15 @@ class AinuKeyboardService : InputMethodService() {
             canvas: Canvas,
             rect: RectF
         ) {
-            val chars = listOf("ア", "A", "1")
+            val chars = listOf("あ", "A", "1")
             val activeChar = when {
                 numberMode -> "1"
                 latinMode -> "A"
-                else -> "ア"
+                else -> "あ"
             }
 
             val sizes = chars.map { char ->
-                if (char == "ア") dp(17).toFloat() else dp(19).toFloat()
+                if (char == "あ") dp(17).toFloat() else dp(19).toFloat()
             }
 
             paint.textAlign = Paint.Align.CENTER
@@ -211,10 +219,10 @@ class AinuKeyboardService : InputMethodService() {
                     val displayLabel = when (label) {
                         "UNDO" -> "↶"
                         "SPACE" -> if (emojiMode || latin) "" else "␣"
-                        "DIACRITICS" -> "゛"
-                        "PUNCTUATION" -> ","
-                        "RETURN" -> if (returnToLatin) "ABC" else "アイウ"
-                        "MODE" -> "アA1"
+                        "DIACRITICS" -> "゛゜"
+                        "PUNCTUATION" -> "、"
+                        "RETURN" -> if (returnToLatin) "ABC" else "あいう"
+                        "MODE" -> "あA1"
                         "⇧" -> if (capsLock || latinShift) "⇪" else "⇧"
                         else -> if (latinMode && label.length == 1 && label[0].isLetter()) {
                             if (latinShift || capsLock) label.uppercase() else label.lowercase()
@@ -271,6 +279,10 @@ class AinuKeyboardService : InputMethodService() {
 
                         if (label == "MODE") {
                             drawModeSwitchKey(canvas, rect)
+                        } else if (label == "DIACRITICS") {
+                            canvas.drawText(displayLabel, rect.centerX(), textY - dp(7), paint)
+                            paint.textSize = dp(10).toFloat()
+                            canvas.drawText("↓ちょん", rect.centerX(), textY + dp(11), paint)
                         } else {
                             canvas.drawText(
                                 displayLabel,
@@ -401,35 +413,91 @@ class AinuKeyboardService : InputMethodService() {
 
     private fun insertText(text: String) {
         val ic = currentInputConnection ?: return
-        undoHistory.add("" to text)
-        ic.commitText(text, 1)
-    }
-
-    
-    private fun replacePreviousText(previous: String, replacement: String) {
-        val ic = currentInputConnection ?: return
-        if (previous.isEmpty()) return
-
-        undoHistory.add(previous to replacement)
-        ic.deleteSurroundingText(previous.length, 0)
-        if (replacement.isNotEmpty()) {
-            ic.commitText(replacement, 1)
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        if (ic.commitText(text, 1)) {
+            rememberEdit(selected, text)
         }
     }
 
+    private fun rememberEdit(previous: String, replacement: String) {
+        undoHistory.add(previous to replacement)
+        if (undoHistory.size > 100) undoHistory.removeAt(0)
+    }
+
+    private fun replacePreviousText(previous: String, replacement: String) {
+        val ic = currentInputConnection ?: return
+        if (previous.isEmpty() || !ic.getSelectedText(0).isNullOrEmpty()) return
+        if (ic.getTextBeforeCursor(previous.length, 0)?.toString() != previous) return
+
+        // InputConnection lengths here are UTF-16 code units. A matched complete
+        // string such as 𛀁 + U+0313 is therefore removed without splitting it.
+        ic.beginBatchEdit()
+        try {
+            if (!ic.deleteSurroundingText(previous.length, 0)) return
+            if (replacement.isNotEmpty() && !ic.commitText(replacement, 1)) {
+                ic.commitText(previous, 1)
+                return
+            }
+            rememberEdit(previous, replacement)
+        } finally {
+            ic.endBatchEdit()
+        }
+    }
+
+    private fun deletePreviousCharacter() {
+        val ic = currentInputConnection ?: return
+        val selected = ic.getSelectedText(0)?.toString().orEmpty()
+        if (selected.isNotEmpty()) {
+            if (ic.commitText("", 1)) rememberEdit(selected, "")
+            return
+        }
+
+        val before = ic.getTextBeforeCursor(64, 0)?.toString().orEmpty()
+        if (before.isEmpty()) return
+        val start = if (Build.VERSION.SDK_INT >= 24) {
+            val breaks = android.icu.text.BreakIterator.getCharacterInstance()
+            breaks.setText(before)
+            breaks.last()
+            breaks.previous().coerceAtLeast(0)
+        } else {
+            // API 23 fallback: consume combining marks with their base character.
+            // This also preserves supplementary characters such as U+1B001.
+            var i = before.length
+            while (i > 0) {
+                val cp = Character.codePointBefore(before, i)
+                i -= Character.charCount(cp)
+                val type = Character.getType(cp)
+                if (type != Character.NON_SPACING_MARK.toInt() &&
+                    type != Character.COMBINING_SPACING_MARK.toInt() &&
+                    type != Character.ENCLOSING_MARK.toInt()) break
+            }
+            i
+        }
+        replacePreviousText(before.substring(start), "")
+    }
 
     private fun undo() {
         val ic = currentInputConnection ?: return
-        if (undoHistory.isEmpty()) return
-
-        val (deleted, inserted) = undoHistory.removeAt(undoHistory.lastIndex)
-        if (inserted.isNotEmpty()) {
-            ic.deleteSurroundingText(inserted.length, 0)
+        if (undoHistory.isEmpty() || !ic.getSelectedText(0).isNullOrEmpty()) return
+        val (deleted, inserted) = undoHistory.last()
+        if (inserted.isNotEmpty() &&
+            ic.getTextBeforeCursor(inserted.length, 0)?.toString() != inserted) {
+            undoHistory.clear()
+            return
         }
-        if (deleted.isNotEmpty()) {
-            ic.commitText(deleted, 1)
+        ic.beginBatchEdit()
+        try {
+            if (inserted.isNotEmpty() && !ic.deleteSurroundingText(inserted.length, 0)) return
+            if (deleted.isNotEmpty() && !ic.commitText(deleted, 1)) {
+                if (inserted.isNotEmpty()) ic.commitText(inserted, 1)
+                return
+            }
+            undoHistory.removeAt(undoHistory.lastIndex)
+        } finally {
+            ic.endBatchEdit()
         }
     }
+
 
     private fun handleKey(label: String, direction: String) {
         if (label == "☺︎記" && !emojiMode) {
@@ -448,14 +516,7 @@ class AinuKeyboardService : InputMethodService() {
                     setInputView(onCreateInputView())
                 }
                 "SPACE" -> insertText(" ")
-                "⌫" -> {
-                    val ic = currentInputConnection
-                    val previous = ic?.getTextBeforeCursor(1, 0)?.toString() ?: ""
-                    if (previous.isNotEmpty()) {
-                        undoHistory.add(previous to "")
-                        ic?.deleteSurroundingText(1, 0)
-                    }
-                }
+                "⌫" -> deletePreviousCharacter()
                 else -> insertText(label)
             }
             return
@@ -521,25 +582,22 @@ class AinuKeyboardService : InputMethodService() {
                 }
             }
 
-            "↵" -> ic.sendKeyEvent(
-                KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER)
-            )
-
-            "⌫" -> {
-                val previous = ic.getTextBeforeCursor(1, 0)?.toString() ?: ""
-                if (previous.isNotEmpty()) {
-                    undoHistory.add(previous to "")
-                    ic.deleteSurroundingText(1, 0)
-                }
+            "↵" -> {
+                undoHistory.clear()
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
             }
 
-            "◂" -> ic.sendKeyEvent(
-                KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT)
-            )
+            "⌫" -> deletePreviousCharacter()
 
-            "▸" -> ic.sendKeyEvent(
-                KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT)
-            )
+            "◂" -> {
+                undoHistory.clear()
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_LEFT)
+            }
+
+            "▸" -> {
+                undoHistory.clear()
+                sendDownUpKeyEvents(KeyEvent.KEYCODE_DPAD_RIGHT)
+            }
 
             "UNDO" -> undo()
 
@@ -549,7 +607,7 @@ class AinuKeyboardService : InputMethodService() {
                     "up" -> "?"
                     "right" -> "!"
                     "down" -> "・"
-                    else -> ","
+                    else -> "、"
                 }
             )
 
@@ -558,7 +616,7 @@ class AinuKeyboardService : InputMethodService() {
                     "left" -> transformPrevious("dakuten")
                     "right" -> transformPrevious("handakuten")
                     "up" -> transformPrevious("small")
-                    "down" -> Unit
+                    "down" -> transformPrevious("chon")
                     else -> cyclePrevious()
                 }
             }
@@ -581,32 +639,14 @@ class AinuKeyboardService : InputMethodService() {
                     }
                 } else {
                     val chars = kanaMap[label] ?: listOf(label)
-                    val chosen = when (direction) {
-                        "left" -> chars.getOrElse(1) { chars[0] }
-                        "up" -> {
-                            if (label == "ヤ") "ユ"
-                            else chars.getOrElse(2) { chars[0] }
-                        }
-                        "right" -> {
-                            if (label == "ヤ") ")"
-                            else chars.getOrElse(3) { chars[0] }
-                        }
-                        "down" -> {
-                            if (label == "ヤ") "ヨ"
-                            else chars.getOrElse(4) { chars[0] }
-                        }
-                        else -> chars[0]
+                    val index = when (direction) {
+                        "left" -> 1
+                        "up" -> 2
+                        "right" -> 3
+                        "down" -> 4
+                        else -> 0
                     }
-
-                    val output = if (label == "ヤ") {
-                        when (direction) {
-                            "left" -> "("
-                            "up" -> "ユ"
-                            "right" -> ")"
-                            "down" -> "ヨ"
-                            else -> "ヤ"
-                        }
-                    } else chosen
+                    val output = chars.getOrElse(index) { chars[0] }
 
                     insertText(output)
                 }
@@ -624,6 +664,7 @@ class AinuKeyboardService : InputMethodService() {
             "dakuten" -> voicedKana
             "handakuten" -> semiVoicedKana
             "small" -> smallKana
+            "chon" -> chonKana
             else -> return
         }
 
@@ -663,103 +704,88 @@ class AinuKeyboardService : InputMethodService() {
 
 
 
+    // Each row is tap, left, up, right, down.
     private val kanaMap = mapOf(
-        "ア" to listOf("ア", "イ", "ウ", "エ", "オ"),
-        "カ" to listOf("カ", "キ", "ク", "ケ", "コ"),
-        "サ" to listOf("サ", "シ", "ス", "セ", "ソ"),
-        "タ" to listOf("タ", "チ", "ツ", "テ", "ト"),
-        "ナ" to listOf("ナ", "ニ", "ヌ", "ネ", "ノ"),
-        "ハ" to listOf("ハ", "ヒ", "フ", "ヘ", "ホ"),
-        "マ" to listOf("マ", "ミ", "ム", "メ", "モ"),
-        "ヤ" to listOf("ヤ", "ユ", "ヨ"),
-        "ラ" to listOf("ラ", "リ", "ル", "レ", "ロ"),
-        "ワ" to listOf("ワ", "ヰ", "ン", "ヱ", "ヲ")
+        "あ" to listOf("あ", "い", "う", "え", "お"),
+        "か" to listOf("か", "き", "く", "け", "こ"),
+        "さ" to listOf("さ", "し", "す", "せ", "そ"),
+        "た" to listOf("た", "ち", "つ", "て", "と"),
+        "な" to listOf("な", "に", "ぬ", "ね", "の"),
+        "は" to listOf("は", "ひ", "ふ", "へ", "ほ"),
+        "ま" to listOf("ま", "み", "む", "め", "も"),
+        "や" to listOf("や", "ー", "ゆ", "𛀁", "よ"),
+        "ら" to listOf("ら", "り", "る", "れ", "ろ"),
+        "わ" to listOf("わ", "ゐ", "ん", "ゑ", "を")
     )
 
-    private val diacriticCycles = listOf(
-        listOf("ア", "ァ"),
-        listOf("イ", "ィ"),
-        listOf("ウ", "ゥ"),
-        listOf("エ", "ェ"),
-        listOf("オ", "ォ"),
-
-        listOf("カ", "ガ"),
-        listOf("キ", "ギ"),
-        listOf("ク", "ㇰ", "グ"),
-        listOf("ケ", "ゲ"),
-        listOf("コ", "ゴ"),
-
-        listOf("サ", "ザ"),
-        listOf("シ", "ㇱ", "ジ"),
-        listOf("ス", "ㇲ", "ズ"),
-        listOf("セ", "セ゚", "ゼ"),
-        listOf("ソ", "ゾ"),
-
-        listOf("タ", "ダ"),
-        listOf("チ", "ヂ"),
-        listOf("ツ", "ッ", "ツ゚", "ヅ"),
-        listOf("テ", "デ"),
-        listOf("ト", "ㇳ", "ト゚", "ド"),
-
-        listOf("ナ", "ナ"),
-        listOf("ニ", "ニ"),
-        listOf("ヌ", "ㇴ"),
-        listOf("ネ", "ネ"),
-        listOf("ノ", "ノ"),
-
-        listOf("ハ", "パ", "ㇵ", "バ"),
-        listOf("ヒ", "ピ", "ㇶ", "ビ"),
-        listOf("フ", "プ", "ㇷ゚", "ㇷ", "ブ"),
-        listOf("ヘ", "ペ", "ㇸ", "ベ"),
-        listOf("ホ", "ポ", "ㇹ", "ボ"),
-
-        listOf("マ", "マ"),
-        listOf("ミ", "ミ"),
-        listOf("ム", "ㇺ"),
-        listOf("メ", "メ"),
-        listOf("モ", "モ"),
-
-        listOf("ヤ", "ャ"),
-        listOf("ユ", "ュ"),
-        listOf("ヨ", "ョ"),
-
-        listOf("ラ", "ㇻ"),
-        listOf("リ", "ㇼ"),
-        listOf("ル", "ㇽ"),
-        listOf("レ", "ㇾ"),
-        listOf("ロ", "ㇿ")
+    // Experimental encoding used by Uchinaa Sans: kana + U+0313.
+    private val chonMark = "\u0313"
+    private val glottalizableKana = listOf(
+        "か", "き", "く", "け", "こ", "た", "ち", "て", "と", "め", "も",
+        "や", "ゆ", "よ", "わ", "ゐ", "ゑ", "ん", "𛀁"
     )
 
-    private val voicedKana = mapOf(
-        "カ" to "ガ", "キ" to "ギ", "ク" to "グ",
-        "ケ" to "ゲ", "コ" to "ゴ",
-        "サ" to "ザ", "シ" to "ジ", "ス" to "ズ",
-        "セ" to "ゼ", "ソ" to "ゾ",
-        "タ" to "ダ", "チ" to "ヂ", "ツ" to "ヅ",
-        "テ" to "デ", "ト" to "ド",
-        "ハ" to "バ", "ヒ" to "ビ", "フ" to "ブ",
-        "ヘ" to "ベ", "ホ" to "ボ"
+    private val chonKana: Map<String, String> = buildMap {
+        for (kana in glottalizableKana) {
+            put(kana, kana + chonMark)
+            put(kana + chonMark, kana)
+        }
+        // Support adding or removing chon AFTER typing an entire supported digraph.
+        // If a mark is needed, it belongs on the full-sized initial kana.
+        val digraphs = listOf(
+            "く" to "ゎ", "く" to "ぃ", "く" to "ぇ",
+            "て" to "ぃ", "と" to "ぅ",
+            "ち" to "ゃ", "ち" to "ゅ", "ち" to "ぇ", "ち" to "ょ"
+        )
+        for ((base, tail) in digraphs) {
+            val plain = base + tail
+            val marked = base + chonMark + tail
+            put(plain, marked)
+            put(marked, plain)
+        }
+    }
+
+    private fun bidirectional(pairs: List<Pair<String, String>>): Map<String, String> = buildMap {
+        for ((plain, modified) in pairs) {
+            put(plain, modified)
+            put(modified, plain)
+        }
+    }
+
+    private val voicedPairs = listOf(
+        "か" to "が", "き" to "ぎ", "く" to "ぐ", "け" to "げ", "こ" to "ご",
+        "さ" to "ざ", "し" to "じ", "す" to "ず", "せ" to "ぜ", "そ" to "ぞ",
+        "た" to "だ", "ち" to "ぢ", "つ" to "づ", "て" to "で", "と" to "ど",
+        "は" to "ば", "ひ" to "び", "ふ" to "ぶ", "へ" to "べ", "ほ" to "ぼ"
+    )
+    private val semiVoicedPairs = listOf(
+        "は" to "ぱ", "ひ" to "ぴ", "ふ" to "ぷ", "へ" to "ぺ", "ほ" to "ぽ",
+        // /N̥/ is a hiragana N followed by COMBINING KATAKANA-HIRAGANA SEMI-VOICED SOUND MARK.
+        "ん" to "ん\u309A"
+    )
+    private val smallPairs = listOf(
+        "あ" to "ぁ", "い" to "ぃ", "う" to "ぅ", "え" to "ぇ", "お" to "ぉ",
+        "や" to "ゃ", "ゆ" to "ゅ", "よ" to "ょ", "つ" to "っ", "わ" to "ゎ"
     )
 
-    private val semiVoicedKana = mapOf(
-        "ハ" to "パ", "ヒ" to "ピ", "フ" to "プ",
-        "ヘ" to "ペ", "ホ" to "ポ",
-        "ㇷ" to "ㇷ゚",
-        "セ" to "セ゚", "ツ" to "ツ゚", "ト" to "ト゚"
+    private val voicedKana = bidirectional(voicedPairs) + mapOf(
+        "ぱ" to "ば", "ぴ" to "び", "ぷ" to "ぶ", "ぺ" to "べ", "ぽ" to "ぼ"
     )
+    private val semiVoicedKana = bidirectional(semiVoicedPairs) + mapOf(
+        "ば" to "ぱ", "び" to "ぴ", "ぶ" to "ぷ", "べ" to "ぺ", "ぼ" to "ぽ"
+    )
+    private val smallKana = bidirectional(smallPairs)
 
-    private val smallKana = mapOf(
-        "ア" to "ァ", "イ" to "ィ", "ウ" to "ゥ",
-        "エ" to "ェ", "オ" to "ォ",
-        "ヤ" to "ャ", "ユ" to "ュ", "ヨ" to "ョ",
-        "ツ" to "ッ",
-        "ク" to "ㇰ", "シ" to "ㇱ", "ス" to "ㇲ",
-        "ト" to "ㇳ", "ヌ" to "ㇴ",
-        "ハ" to "ㇵ", "ヒ" to "ㇶ", "フ" to "ㇷ",
-        "プ" to "ㇷ゚",
-        "ヘ" to "ㇸ", "ホ" to "ㇹ",
-        "ム" to "ㇺ",
-        "ラ" to "ㇻ", "リ" to "ㇼ", "ル" to "ㇽ",
-        "レ" to "ㇾ", "ロ" to "ㇿ"
-    )
+    // Tapping the modifier key cycles the variants of the preceding full-sized kana.
+    // Directional flicks select the corresponding transformation directly.
+    private val diacriticCycles: List<List<String>> = kanaMap.values
+        .flatten().distinct().map { base ->
+            listOfNotNull(
+                base,
+                semiVoicedPairs.firstOrNull { it.first == base }?.second,
+                smallPairs.firstOrNull { it.first == base }?.second,
+                voicedPairs.firstOrNull { it.first == base }?.second,
+                if (base in glottalizableKana) base + chonMark else null
+            )
+        }.filter { it.size > 1 }
 }
