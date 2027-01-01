@@ -795,12 +795,16 @@ class AinuKeyboardService : InputMethodService() {
     // Directional flicks select the corresponding transformation directly.
     private val diacriticCycles: List<List<String>> = kanaMap.values
         .flatten().distinct().map { base ->
-            listOfNotNull(
-                base,
-                smallPairs.firstOrNull { it.first == base }?.second,
-                voicedPairs.firstOrNull { it.first == base }?.second,
-                semiVoicedPairs.firstOrNull { it.first == base }?.second,
-                if (base in glottalizableKana) base + chonMark else null
-            )
+            if (base == "ん") {
+                listOf("ん", "ん\u0313", "ん\u309A")
+            } else {
+                listOfNotNull(
+                    base,
+                    smallPairs.firstOrNull { it.first == base }?.second,
+                    voicedPairs.firstOrNull { it.first == base }?.second,
+                    semiVoicedPairs.firstOrNull { it.first == base }?.second,
+                    if (base in glottalizableKana) base + chonMark else null
+                )
+            }
         }.filter { it.size > 1 }
 }
