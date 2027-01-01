@@ -286,7 +286,7 @@ class AinuKeyboardService : InputMethodService() {
         private val uchinaaTypeface = runCatching {
             Typeface.createFromAsset(
                 this@AinuKeyboardService.assets,
-                "fonts/UchinaaSansPrototype04-Regular.otf"
+                "fonts/UchinaaSans-Regular.otf"
             )
         }.getOrDefault(Typeface.DEFAULT)
         private val previewPaint = Paint(Paint.ANTI_ALIAS_FLAG)
