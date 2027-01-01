@@ -8,7 +8,7 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "org.ainu.keyboard"
+        applicationId = "org.okinawan.keyboard"
         minSdk = 23
         targetSdk = 28
         versionCode = 1
