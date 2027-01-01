@@ -14,5 +14,5 @@ google()
 mavenCentral()
 }
 }
-rootProject.name = "AinuKeyboard"
+rootProject.name = "OkinawanKeyboard"
 include(":app")
